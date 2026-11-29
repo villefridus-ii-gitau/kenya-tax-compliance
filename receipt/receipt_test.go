@@ -73,6 +73,23 @@ func sampleZohoReceipt() ReceiptData {
 	}
 }
 
+func TestPrinterTextAndSandboxEvidence(t *testing.T) {
+	data := sampleZohoReceipt()
+	data.EvidenceSource = oscu.EvidenceSandbox
+	data.Seller.LegalName = "Demo\x1b\x70\x00Printer"
+	raw, err := RenderESCPOS(data, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("\x1b\x70\x00")) || !bytes.Contains(raw, []byte("KRA SANDBOX")) {
+		t.Fatal("printer output must filter control bytes in text and label sandbox evidence")
+	}
+	html, err := RenderHTML(data)
+	if err != nil || !strings.Contains(html, "KRA SANDBOX") {
+		t.Fatalf("sandbox label missing from receipt HTML: %v", err)
+	}
+}
+
 func TestAllReceiptFormatsAndTruthfulness(t *testing.T) {
 	d := sampleZohoReceipt()
 

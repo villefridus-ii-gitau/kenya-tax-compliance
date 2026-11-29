@@ -77,7 +77,7 @@ func TestAPIHostMountCalculateInvoiceReceiptAndSecurity(t *testing.T) {
 
 	// Fail-closed mutation & webhook check on secured hub
 	secHub, err := taxhub.New(context.Background(), taxhub.Config{
-		Environment: oscu.EnvLocal,
+		Environment:  oscu.EnvLocal,
 		APIAuthToken: "secret-token",
 	})
 	if err != nil {
@@ -95,5 +95,51 @@ func TestAPIHostMountCalculateInvoiceReceiptAndSecurity(t *testing.T) {
 	secSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/webhooks/kra/oscu", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when webhook secret not configured, got %d", rec.Code)
+	}
+}
+
+func TestFiscalAuthorizationAndTenantScope(t *testing.T) {
+	hub, err := taxhub.New(t.Context(), taxhub.Config{APIAuthToken: "fixture-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	server := NewServerWithOptions(hub, ServerOptions{
+		// Observability middleware must not disable bearer authorization.
+		Middleware:          func(next http.Handler) http.Handler { return next },
+		ResolveTenant:       func(*http.Request) (string, error) { return "merchant-a", nil },
+		MaxRequestBodyBytes: 128,
+	})
+	for _, tc := range []struct {
+		method, path, body string
+		token              bool
+		want               int
+	}{
+		{http.MethodGet, "/health", "", false, http.StatusOK},
+		{http.MethodGet, "/v1/invoices", "", false, http.StatusUnauthorized},
+		{http.MethodGet, "/v1/invoices/secret/receipt", "", false, http.StatusUnauthorized},
+		{http.MethodGet, "/v1/readiness", "", false, http.StatusUnauthorized},
+		{http.MethodGet, "/v1/audit", "", false, http.StatusUnauthorized},
+		{http.MethodGet, "/v1/oscu/customer", "", false, http.StatusUnauthorized},
+		{http.MethodGet, "/v1/invoices?tenant_id=merchant-b", "", true, http.StatusForbidden},
+		{http.MethodGet, "/v1/invoices?tenant_id=merchant-a", "", true, http.StatusOK},
+		{http.MethodGet, "/v1/invoices/test/retry", "", true, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/oscu/stock-master", "", true, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/sellers", `{"tenant_id":"merchant-b"}`, true, http.StatusForbidden},
+		{http.MethodPost, "/v1/invoices", "null", true, http.StatusBadRequest},
+		{http.MethodPost, "/v1/invoices", "{} {}", true, http.StatusBadRequest},
+		{http.MethodPost, "/v1/invoices", "{}" + strings.Repeat(" ", 200), true, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.method+" "+tc.path+"/"+tc.body[:min(len(tc.body), 10)], func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.token {
+				req.Header.Set("Authorization", "Bearer fixture-token")
+			}
+			rec := httptest.NewRecorder()
+			server.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
 	}
 }

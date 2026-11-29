@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-pdf/fpdf"
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
@@ -35,11 +36,11 @@ func RenderPDF(data ReceiptData) ([]byte, error) {
 	pdf.AddPage()
 
 	// Local fixture or non-tax-invoice banner
-	if data.IsLocalFixture {
+	if label := data.fixtureLabel(); label != "" {
 		pdf.SetFillColor(255, 244, 229)
 		pdf.SetTextColor(140, 70, 0)
 		pdf.SetFont("Helvetica", "B", 8.5)
-		pdf.CellFormat(contentW, 6, "LOCAL FIXTURE — SIMULATED eTIMS EVIDENCE (NOT OFFICIAL KRA ACCEPTANCE)", "1", 1, "C", true, 0, "")
+		pdf.CellFormat(contentW, 6, label, "1", 1, "C", true, 0, "")
 		pdf.Ln(3)
 	} else if !data.HasCompleteSCU() {
 		pdf.SetFillColor(245, 245, 245)
@@ -303,11 +304,21 @@ func compactLines(vals ...string) []string {
 }
 
 func truncateStr(s string, max int) string {
-	if len(s) <= max {
+	if max <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
 		return s
 	}
-	if max <= 3 {
-		return s[:max]
+	end, suffix := max, ""
+	if max > 3 {
+		end, suffix = max-3, "..."
 	}
-	return s[:max-3] + "..."
+	for pos := range s {
+		if end == 0 {
+			return s[:pos] + suffix
+		}
+		end--
+	}
+	return s
 }

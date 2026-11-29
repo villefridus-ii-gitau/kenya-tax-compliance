@@ -3,17 +3,17 @@ package oscu
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
 )
 
@@ -22,7 +22,12 @@ const (
 	maxHTTPTimeout        = 60 * time.Second
 	defaultMaxRequestSize = 1 << 20 // 1 MiB
 	defaultMaxRespSize    = 2 << 20 // 2 MiB
-	maxErrorSnippetBytes  = 4 << 10 // 4 KiB
+)
+
+var (
+	ErrTransportInactive = errors.New("OSCU HTTP transport is not active")
+	ErrMissingCmcKey     = errors.New("OSCU communication key is required")
+	ErrProvider          = errors.New("OSCU provider request failed")
 )
 
 // Transport defines the complete KRA eTIMS OSCU v2.0 client contract (all 21 endpoints).
@@ -84,12 +89,7 @@ type HTTPClient struct {
 	cfg        ClientConfig
 	httpClient *http.Client
 	baseURL    string
-}
-
-type dormantTransport struct{}
-
-func (dormantTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, errors.New("OSCU transport is disabled; zero outbound requests permitted")
+	configErr  error
 }
 
 // NewHTTPClient creates a hardened HTTPClient for Sandbox, Production, or Disabled mode.
@@ -106,7 +106,7 @@ func NewHTTPClient(cfg ClientConfig) *HTTPClient {
 	if cfg.MaxResponseBytes <= 0 {
 		cfg.MaxResponseBytes = defaultMaxRespSize
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	baseURL := strings.TrimSpace(cfg.BaseURL)
 	if baseURL == "" {
 		switch cfg.Environment {
 		case EnvSandbox:
@@ -116,28 +116,42 @@ func NewHTTPClient(cfg ClientConfig) *HTTPClient {
 		}
 	}
 
-	rt := cfg.HTTPTransport
-	if cfg.Environment == EnvDisabled {
-		rt = dormantTransport{}
-	} else if rt == nil {
-		base := http.DefaultTransport.(*http.Transport).Clone()
-		base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		rt = base
+	client := &HTTPClient{cfg: cfg, httpClient: httpguard.Client(cfg.HTTPTimeout, cfg.HTTPTransport)}
+	switch cfg.Environment {
+	case EnvDisabled:
+	case EnvSandbox, EnvProduction:
+		u, err := httpguard.Endpoint(baseURL, cfg.Environment == EnvSandbox)
+		if err != nil {
+			client.configErr = fmt.Errorf("invalid OSCU base URL: %w", err)
+		} else if u.ForceQuery || u.RawQuery != "" {
+			client.configErr = errors.New("OSCU base URL cannot contain a query")
+		} else {
+			client.baseURL = strings.TrimRight(u.String(), "/")
+		}
+	default:
+		client.configErr = errors.New("OSCU HTTP environment must be SANDBOX, PRODUCTION, or DISABLED")
 	}
-
-	client := &http.Client{
-		Timeout:   cfg.HTTPTimeout,
-		Transport: rt,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("OSCU provider redirects are not permitted")
-		},
-	}
-	return &HTTPClient{cfg: cfg, httpClient: client, baseURL: baseURL}
+	return client
 }
 
-func (c *HTTPClient) Name() string                   { return "KRA_ETIMS_OSCU_HTTP" }
-func (c *HTTPClient) Environment() Environment       { return c.cfg.Environment }
-func (c *HTTPClient) EvidenceSource() EvidenceSource { return EvidenceProvider }
+// ConfigError reports invalid transport configuration before the first request.
+func (c *HTTPClient) ConfigError() error { return c.configErr }
+
+// SubmissionReady checks local configuration without making a network request.
+func (c *HTTPClient) SubmissionReady() error { return c.checkReady(true) }
+
+func (c *HTTPClient) Name() string             { return "KRA_ETIMS_OSCU_HTTP" }
+func (c *HTTPClient) Environment() Environment { return c.cfg.Environment }
+func (c *HTTPClient) EvidenceSource() EvidenceSource {
+	switch c.cfg.Environment {
+	case EnvSandbox:
+		return EvidenceSandbox
+	case EnvProduction:
+		return EvidenceProvider
+	default:
+		return EvidenceNone
+	}
+}
 func (c *HTTPClient) Available() bool {
 	return (c.cfg.Environment == EnvSandbox || c.cfg.Environment == EnvProduction) && c.baseURL != ""
 }
@@ -259,11 +273,7 @@ func (c *HTTPClient) SaveTrnsSalesOsdc(ctx context.Context, req *SaveSaleRequest
 		return nil, errors.New("sale request is nil")
 	}
 	payload := *req
-	if c.cfg.SendCmcKeyInBody {
-		payload.CmcKey = c.cfg.CmcKey
-	} else {
-		payload.CmcKey = ""
-	}
+	payload.CmcKey = ""
 	var resp SaveSaleResponse
 	if err := c.post(ctx, PathSaveTrnsSalesOsdc, true, &payload, &resp, false); err != nil {
 		return nil, err
@@ -276,6 +286,9 @@ func (c *HTTPClient) SelectTrnsSalesList(ctx context.Context, req *LastReqReques
 	if err := c.post(ctx, PathSelectTrnsSalesList, true, req, &resp, true); err != nil {
 		return nil, err
 	}
+	for i := range resp.Data.SaleList {
+		resp.Data.SaleList[i].CmcKey = ""
+	}
 	return &resp, nil
 }
 
@@ -283,8 +296,11 @@ func (c *HTTPClient) QuerySaleRecovery(ctx context.Context, invoiceNumber int64)
 	if !c.cfg.RecoveryQueryEnabled {
 		return nil, errors.New("OSCU recovery query interface is disabled for this deployment")
 	}
-	if !c.Available() {
-		return nil, errors.New("OSCU HTTP transport is not active")
+	if err := c.checkReady(true); err != nil {
+		return nil, err
+	}
+	if invoiceNumber <= 0 {
+		return nil, errors.New("invoice number must be positive")
 	}
 	endpoint := c.baseURL + PathSelectTrnsSalesOsdc + "?invcNo=" + url.QueryEscape(strconv.FormatInt(invoiceNumber, 10))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -294,6 +310,9 @@ func (c *HTTPClient) QuerySaleRecovery(ctx context.Context, invoiceNumber int64)
 	c.setHeaders(httpReq, true)
 	var resp QuerySaleResponse
 	if err := c.do(httpReq, &resp); err != nil {
+		return nil, err
+	}
+	if err := checkResult(PathSelectTrnsSalesOsdc, &resp, true); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -354,21 +373,41 @@ func (c *HTTPClient) setHeaders(r *http.Request, includeCmcKey bool) {
 }
 
 type resultHeader interface {
-	result() (string, string)
+	header() *BaseResponse
 }
 
-func (b BaseResponse) result() (string, string) { return b.ResultCode, b.ResultMsg }
+func (b *BaseResponse) header() *BaseResponse { return b }
+
+func (c *HTTPClient) checkReady(needCmcKey bool) error {
+	if c.configErr != nil {
+		return c.configErr
+	}
+	if !c.Available() {
+		return ErrTransportInactive
+	}
+	if needCmcKey && strings.TrimSpace(c.cfg.CmcKey) == "" {
+		return ErrMissingCmcKey
+	}
+	return nil
+}
 
 func (c *HTTPClient) post(ctx context.Context, path string, needCmcKey bool, payload any, out resultHeader, allowNoData bool) error {
-	if !c.Available() {
-		return errors.New("OSCU HTTP transport is not active")
+	if err := c.checkReady(needCmcKey); err != nil {
+		return err
 	}
-	if payload == nil {
+	// All typed requests are pointers, including typed nils in the transport API.
+	if payload == nil || reflect.ValueOf(payload).IsNil() {
 		return errors.New("OSCU request payload is nil")
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode OSCU %s: %w", path, err)
+	}
+	if needCmcKey && c.cfg.SendCmcKeyInBody {
+		key, _ := json.Marshal(c.cfg.CmcKey)
+		raw = append(raw[:len(raw)-1], `,"cmcKey":`...)
+		raw = append(raw, key...)
+		raw = append(raw, '}')
 	}
 	if int64(len(raw)) > c.cfg.MaxRequestBytes {
 		return fmt.Errorf("OSCU %s request exceeds %d bytes", path, c.cfg.MaxRequestBytes)
@@ -381,32 +420,65 @@ func (c *HTTPClient) post(ctx context.Context, path string, needCmcKey bool, pay
 	if err := c.do(httpReq, out); err != nil {
 		return err
 	}
-	code, msg := out.result()
+	return checkResult(path, out, allowNoData)
+}
+
+func checkResult(path string, out resultHeader, allowNoData bool) error {
+	header := out.header()
+	code := header.ResultCode
+	if len(code) != 3 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return fmt.Errorf("%w: response is missing a valid result code", ErrProvider)
+	}
+	info := tax.LookupResultCode(code)
+	// Provider messages can echo credentials and request content.
+	header.ResultMsg = info.Meaning
 	if code != ResultSuccess && !(allowNoData && code == ResultNoData) {
+		if path == PathSaveTrnsSalesOsdc && !DefiniteSaleRejection(code) {
+			return &UncertainSaleError{Code: code}
+		}
 		return &RejectionError{
 			Endpoint: path,
 			Code:     code,
-			Message:  msg,
-			Info:     tax.LookupResultCode(code),
+			Message:  info.Meaning,
+			Info:     info,
 		}
 	}
 	return nil
 }
 
+// DefiniteSaleRejection identifies responses that fail before a sale can be recorded.
+// Duplicate, registration, and server errors require reconciliation.
+func DefiniteSaleRejection(code string) bool {
+	switch code {
+	case "900", "901", "903", "910", "912":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *HTTPClient) do(req *http.Request, out any) error {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("OSCU transport error: %w", err)
+		if cause := req.Context().Err(); cause != nil {
+			return fmt.Errorf("%w: %w", ErrProvider, cause)
+		}
+		return fmt.Errorf("%w: transport error", ErrProvider)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorSnippetBytes))
-		return fmt.Errorf("OSCU HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return fmt.Errorf("%w: HTTP status %d", ErrProvider, resp.StatusCode)
 	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, c.cfg.MaxResponseBytes))
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("decode OSCU response: %w", err)
+	raw, err := httpguard.ReadBody(resp.Body, c.cfg.MaxResponseBytes)
+	if err != nil {
+		if errors.Is(err, httpguard.ErrResponseTooLarge) {
+			return fmt.Errorf("%w: %w", ErrProvider, err)
+		}
+		return fmt.Errorf("%w: could not read response", ErrProvider)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("%w: invalid JSON response", ErrProvider)
 	}
 	return nil
 }

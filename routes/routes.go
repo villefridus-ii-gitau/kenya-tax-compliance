@@ -116,6 +116,9 @@ func ResolveCategory(cat string) ([]RouteSpec, error) {
 // SuggestRoute returns up to 3 closest matching route paths for a 404 path.
 func SuggestRoute(path string) []string {
 	p := strings.ToLower(strings.TrimSpace(path))
+	if len(p) > 256 {
+		return nil
+	}
 	best := make([]RouteSpec, 0, 3)
 	bestDist := make([]int, 0, 3)
 	for _, r := range registry {
@@ -152,8 +155,13 @@ func ValidatePrefix(prefix string) error {
 	if !strings.HasPrefix(p, "/") {
 		return fmt.Errorf("mount prefix %q must start with '/'", prefix)
 	}
-	if strings.ContainsAny(p, " ?#") {
+	if strings.ContainsAny(p, " \t\r\n?#%{}\\") || strings.Contains(p, "//") {
 		return fmt.Errorf("mount prefix %q contains invalid characters", prefix)
+	}
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return fmt.Errorf("mount prefix %q contains a path traversal segment", prefix)
+		}
 	}
 	return nil
 }

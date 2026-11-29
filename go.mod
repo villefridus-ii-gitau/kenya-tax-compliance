@@ -1,6 +1,6 @@
 module github.com/kenya-tax-compliance/kenya-tax-compliance
 
-go 1.27.3
+go 1.26.0
 
 require (
 	github.com/go-pdf/fpdf v0.9.0

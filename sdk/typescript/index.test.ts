@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { KenyaTaxClient } from "./index.ts";
+import { KenyaTaxClient } from "./dist/index.js";
 
 assert.throws(() => new KenyaTaxClient("ftp://bad"));
 const client = new KenyaTaxClient("http://localhost:8094");

@@ -183,3 +183,40 @@ func TestEngineFullLifecycleReconciliationCreditNoteAndVAT3(t *testing.T) {
 		t.Fatalf("tourism levy invoice failed: err=%v, doc=%+v", err, tlRes)
 	}
 }
+
+func TestCancellationPersistsUncertainOutcome(t *testing.T) {
+	mem := store.NewMemoryStore()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	eng, err := New(Config{Store: mem, OSCU: cancelingSaleTransport{
+		Simulator: oscu.NewSimulator(), cancel: cancel,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ConfigureSeller(ctx, store.SellerConfig{TIN: "P052296195S", DeviceSerial: "DVC1", LegalName: "Test Seller"}); err != nil {
+		t.Fatal(err)
+	}
+	req := InvoiceRequest{IdempotencyKey: "canceled-order", Lines: []tax.PriceInput{{UnitPriceCents: 1000}}}
+	res, err := eng.CreateInvoice(ctx, req)
+	if !errors.Is(err, ErrSubmissionPending) || !errors.Is(err, context.Canceled) || res == nil {
+		t.Fatalf("expected uncertain fiscal result with cancellation, got %v, %v", res, err)
+	}
+	doc, err := mem.GetDocument(t.Context(), "default", res.Document.ID)
+	if err != nil || !doc.ReconcileRequired {
+		t.Fatalf("cancellation lost the fiscal outcome: %v, %v", doc, err)
+	}
+	if _, err := eng.RetryDocument(t.Context(), "", doc.ID); !errors.Is(err, ErrBlindRetry) {
+		t.Fatalf("canceled submission should block retry: %v", err)
+	}
+}
+
+type cancelingSaleTransport struct {
+	*oscu.Simulator
+	cancel context.CancelFunc
+}
+
+func (c cancelingSaleTransport) SaveTrnsSalesOsdc(ctx context.Context, _ *oscu.SaveSaleRequest) (*oscu.SaveSaleResponse, error) {
+	c.cancel()
+	return nil, ctx.Err()
+}

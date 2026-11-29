@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
@@ -122,13 +123,13 @@ func TestAll21OSCUFlowsOverHTTP(t *testing.T) {
 		t.Fatalf("QuerySaleRecovery failed: %v", err)
 	}
 
-	// Duplicate invoice rejection (911)
+	// A duplicate number means the sale needs reconciliation.
 	if _, err := client.SaveTrnsSalesOsdc(ctx, saleReq); err == nil {
 		t.Fatal("expected duplicate invoice error")
 	} else {
-		var rej *RejectionError
-		if !errors.As(err, &rej) || rej.Code != "911" {
-			t.Fatalf("expected RejectionError 911, got %v", err)
+		var uncertain *UncertainSaleError
+		if !errors.As(err, &uncertain) || uncertain.Code != "911" {
+			t.Fatalf("expected uncertain sale result 911, got %v", err)
 		}
 	}
 
@@ -158,6 +159,43 @@ func TestAll21OSCUFlowsOverHTTP(t *testing.T) {
 	}
 	if _, err := client.SaveStockMaster(ctx, &SaveStockMasterRequest{TIN: "P052296195S", BranchID: "00", ItemCode: "3570100F", RemainingQty: money.QtyFromInt(10), RegrID: "sys", RegrName: "sys", ModrID: "sys", ModrName: "sys"}); err != nil {
 		t.Fatalf("SaveStockMaster failed: %v", err)
+	}
+}
+
+func TestOSCURejectsUntrustedResponses(t *testing.T) {
+	const secret = "test-communication-key"
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"oversized", `{"resultCd":"000"}` + strings.Repeat(" ", 200), http.StatusOK},
+		{"additional JSON", `{"resultCd":"000"} {}`, http.StatusOK},
+		{"missing result", `{"resultMsg":"` + secret + `"}`, http.StatusOK},
+		{"error body", secret, http.StatusBadGateway},
+		{"ambiguous result", `{"resultCd":"994","resultMsg":"` + secret + `"}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("cmcKey") != secret {
+					t.Error("missing communication key header")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			client := NewHTTPClient(ClientConfig{
+				Environment: EnvSandbox, BaseURL: srv.URL, CmcKey: secret, MaxResponseBytes: 128,
+			})
+			_, err := client.SaveTrnsSalesOsdc(t.Context(), &SaveSaleRequest{})
+			var rejection *RejectionError
+			if !errors.Is(err, ErrProvider) || errors.As(err, &rejection) || strings.Contains(err.Error(), secret) {
+				t.Fatalf("expected a sanitized, uncertain provider error, got %v", err)
+			}
+		})
+	}
+	production := NewHTTPClient(ClientConfig{Environment: EnvProduction, BaseURL: "http://127.0.0.1:9000"})
+	if production.Available() || production.ConfigError() == nil {
+		t.Fatal("production must reject plaintext OSCU endpoints")
 	}
 }
 

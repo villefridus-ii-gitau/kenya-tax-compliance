@@ -1,0 +1,101 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        go: ["1.26.x", "1.27.x"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+      - run: go mod verify
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        if: matrix.go == '1.27.x'
+      - name: Build without CGO
+        if: matrix.go == '1.27.x'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=arm64 go build -mod=readonly ./...
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly ./...
+          GOOS=windows GOARCH=amd64 go build -mod=readonly ./...
+
+  sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ktc-test-fixture
+          POSTGRES_DB: ktc_test
+        ports: ["5432/tcp"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d ktc_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ktc-test-fixture
+          MYSQL_DATABASE: ktc_test
+          MYSQL_USER: ktc_test
+          MYSQL_PASSWORD: ktc-test-fixture
+        ports: ["3306/tcp"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+      - run: go test -race -count=1 -run TestFiscalTransactionsAcrossConnections ./store/sql
+        env:
+          KTC_TEST_POSTGRES_DSN: postgres://postgres:ktc-test-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/ktc_test?sslmode=disable
+          KTC_TEST_MYSQL_DSN: ktc_test:ktc-test-fixture@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/ktc_test
+
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ./sdk/python
+      - run: python -m unittest discover -s sdk/python/tests
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+        working-directory: sdk/typescript
+      - run: npm test
+        working-directory: sdk/typescript
+      - run: npm pack --dry-run
+        working-directory: sdk/typescript

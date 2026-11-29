@@ -53,6 +53,8 @@
   <button onclick="showTab('oscu', this)">4. OSCU, VAT3 &amp; Audit</button>
 </nav>
 <main>
+  <label for="api-token">API Bearer token</label>
+  <input id="api-token" type="password" autocomplete="off" spellcheck="false" placeholder="Required for secured fiscal operations">
   <section id="tab-calc" class="tab active">
     <div class="grid">
       <div class="card">
@@ -67,7 +69,7 @@
           <option value="C">C — Zero-Rated (0%, input VAT claimable)</option>
           <option value="A">A — Exempt (0%, no input VAT claim)</option>
           <option value="D">D — Non-VAT (0%, out of scope)</option>
-          <option value="E">E — Reduced Rate (8%)</option>
+          <option value="E">E — Historical 8% Rate</option>
         </select>
         <label>Price Mode</label>
         <select id="c-mode">
@@ -138,30 +140,48 @@
   </section>
 </main>
 <script>
-const apiBase = window.location.pathname.replace(/\/ui\/?.*$/, '');
+const apiBase = window.location.pathname.replace(/\/ui\/(?:index\.html)?$/, '');
 function showTab(name, btn) {
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
   if (btn) btn.classList.add('active');
 }
+function apiRequest(path, options = {}) {
+  const headers = new Headers(options.headers);
+  const token = document.getElementById('api-token').value.trim();
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  return fetch(apiBase + path, { ...options, headers, redirect: 'error' });
+}
 async function apiFetch(path, opts) {
-  const res = await fetch(apiBase + path, opts);
-  const txt = await res.text();
-  try { return { ok: res.ok, status: res.status, data: JSON.parse(txt) }; }
-  catch { return { ok: res.ok, status: res.status, data: txt }; }
+  try {
+    const res = await apiRequest(path, opts);
+    return { ok: res.ok, status: res.status, data: await res.json() };
+  } catch {
+    return { ok: false, data: { error: 'Could not read the API response' } };
+  }
+}
+function element(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 async function init() {
   const h = await apiFetch('/health');
   document.getElementById('healthPill').textContent = h.ok ? ('Status: OK · ' + (h.data.oscu_environment || 'LOCAL')) : 'Offline';
   const g = await apiFetch('/v1/tax/guide');
   if (g.ok && Array.isArray(g.data.guides)) {
-    let html = '<table><thead><tr><th>Code</th><th>Tax</th><th>Rates</th><th>Deadline</th></tr></thead><tbody>';
+    const table = element('table');
+    const header = table.createTHead().insertRow();
+    for (const title of ['Code', 'Tax', 'Rates', 'Deadline']) header.append(element('th', title));
+    const body = table.createTBody();
     for (const row of g.data.guides) {
-      html += `<tr><td><strong>${row.code}</strong></td><td>${row.name}</td><td>${row.rate_summary}</td><td>${row.filing_deadline}</td></tr>`;
+      const tr = body.insertRow();
+      for (const value of [row.code, row.name, row.rate_summary, row.filing_deadline]) {
+        tr.insertCell().textContent = value;
+      }
     }
-    html += '</tbody></table>';
-    document.getElementById('g-list').innerHTML = html;
+    document.getElementById('g-list').replaceChildren(table);
   }
 }
 async function calcPrice() {
@@ -202,33 +222,61 @@ async function suggestTax() {
   const q = encodeURIComponent(document.getElementById('g-query').value);
   const r = await apiFetch('/v1/tax/suggest?q=' + q);
   if (r.ok && Array.isArray(r.data.suggestions)) {
-    let html = '';
+    const list = document.createDocumentFragment();
     for (const s of r.data.suggestions) {
-      html += `<div style="border:1px solid #e2e8f0;padding:12px;border-radius:6px;margin-bottom:8px;">
-        <span class="badge ${s.tax_type}">Code ${s.tax_type} (${s.rate_percent})</span>
-        <strong>${s.tax_label}</strong> · Input VAT Claimable: <strong>${s.input_vat_recoverable ? 'YES' : 'NO'}</strong>
-        <div style="font-size:13px;margin-top:4px;">${s.explanation}</div>
-        <div style="font-size:12px;color:#64748b;margin-top:4px;">Legal: ${s.legal_schedule} · UNSPSC Hint: ${s.item_class_hint || 'N/A'}</div>
-      </div>`;
+      const item = element('div');
+      const badge = element('span', `Code ${s.tax_type} (${s.rate_percent})`);
+      badge.className = 'badge';
+      if (/^[A-E]$/.test(s.tax_type)) badge.classList.add(s.tax_type);
+      item.append(badge, element('strong', ' ' + s.tax_label),
+        element('div', 'Input VAT claimable ' + (s.input_vat_recoverable ? 'yes' : 'no')),
+        element('div', s.explanation),
+        element('div', `${s.legal_schedule} · UNSPSC ${s.item_class_hint || 'N/A'}`));
+      list.append(item);
     }
-    document.getElementById('g-suggest-out').innerHTML = html;
+    document.getElementById('g-suggest-out').replaceChildren(list);
   }
 }
 async function loadReceipt(fmt) {
   const id = document.getElementById('r-doc-id').value.trim();
   if (!id) return;
   const wrap = document.getElementById('r-preview-wrap');
-  if (fmt === 'html') {
-    wrap.innerHTML = `<iframe class="preview" src="${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=html"></iframe>`;
-  } else {
-    const res = await fetch(`${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=${fmt}`);
-    wrap.innerHTML = `<pre>${await res.text()}</pre>`;
+  try {
+    const res = await apiRequest(`/v1/invoices/${encodeURIComponent(id)}/receipt?format=${encodeURIComponent(fmt)}`);
+    const content = await res.text();
+    if (res.ok && fmt === 'html') {
+      const frame = element('iframe');
+      frame.className = 'preview';
+      frame.title = 'Receipt preview';
+      frame.setAttribute('sandbox', '');
+      frame.srcdoc = content;
+      wrap.replaceChildren(frame);
+    } else {
+      wrap.replaceChildren(element('pre', content));
+    }
+  } catch {
+    wrap.replaceChildren(element('p', 'Could not load receipt'));
   }
 }
-function downloadPDF() {
+async function downloadPDF() {
   const id = document.getElementById('r-doc-id').value.trim();
   if (!id) return;
-  window.open(`${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=pdf`, '_blank');
+  const wrap = document.getElementById('r-preview-wrap');
+  try {
+    const res = await apiRequest(`/v1/invoices/${encodeURIComponent(id)}/receipt?format=pdf`);
+    if (!res.ok) {
+      wrap.replaceChildren(element('pre', await res.text()));
+      return;
+    }
+    const link = element('a');
+    const objectURL = URL.createObjectURL(await res.blob());
+    link.href = objectURL;
+    link.download = 'receipt.pdf';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(objectURL), 1000);
+  } catch {
+    wrap.replaceChildren(element('p', 'Could not download PDF'));
+  }
 }
 async function loadReadiness() {
   const r = await apiFetch('/v1/readiness');

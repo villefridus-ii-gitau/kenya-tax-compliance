@@ -3,7 +3,6 @@ package kenyatax
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
@@ -24,23 +23,23 @@ func (e *ConfigError) Error() string {
 
 // QuickConfig is a simplified setup struct for QuickStart.
 type QuickConfig struct {
-	Environment    Environment
-	ServerURL      string
-	TIN            string
-	BranchID       string
-	DeviceSerial   string
-	CmcKey         string
-	LegalName      string
-	TradingName    string
-	Address        string
-	City           string
-	PostalCode     string
-	Dialect        Dialect
-	DSN            string
-	APIAuthToken   string
-	WebhookSecret  string
-	DefaultTenant  string
-	Hooks          Hooks
+	Environment   Environment
+	ServerURL     string
+	TIN           string
+	BranchID      string
+	DeviceSerial  string
+	CmcKey        string
+	LegalName     string
+	TradingName   string
+	Address       string
+	City          string
+	PostalCode    string
+	Dialect       Dialect
+	DSN           string
+	APIAuthToken  string
+	WebhookSecret string
+	DefaultTenant string
+	Hooks         Hooks
 }
 
 // QuickStart validates QuickConfig, opens the store, configures the seller,
@@ -73,11 +72,12 @@ func QuickStart(ctx context.Context, q QuickConfig) (*Client, error) {
 		if strings.TrimSpace(q.CmcKey) == "" {
 			problems = append(problems, fmt.Sprintf("CmcKey is required for %s environment", env))
 		}
-		if q.ServerURL != "" {
-			if u, err := url.Parse(q.ServerURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-				problems = append(problems, fmt.Sprintf("ServerURL %q must be a valid http(s) URL", q.ServerURL))
-			}
+		if err := oscu.NewHTTPClient(oscu.ClientConfig{Environment: env, BaseURL: q.ServerURL}).ConfigError(); err != nil {
+			problems = append(problems, err.Error())
 		}
+	}
+	if env == EnvProduction && strings.TrimSpace(q.DSN) == "" {
+		problems = append(problems, "DSN is required for a persistent production store")
 	}
 	if len(problems) > 0 {
 		return nil, &ConfigError{Problems: problems}
@@ -128,10 +128,10 @@ func QuickStart(ctx context.Context, q QuickConfig) (*Client, error) {
 		return nil, err
 	}
 	if env == EnvLocal {
-		_, _ = client.InitializeDevice(ctx, q.DefaultTenant)
+		if _, err := client.InitializeDevice(ctx, q.DefaultTenant); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
 	}
 	return client, nil
 }
-
-// Keep oscu import referenced cleanly.
-var _ = oscu.ResultSuccess

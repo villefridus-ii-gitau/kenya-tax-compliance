@@ -1,7 +1,5 @@
-// Package verify executes an end-to-end verification suite covering Kenyan tax
-// math, Tax Guide & Classifier, all 21 OSCU v2.0 endpoints, receipt rendering,
-// reconciliation & credit notes, VAT3 return, fail-closed security, SQL tables,
-// and SHA-256 audit chain integrity.
+// Package verify runs local smoke checks for tax arithmetic, fiscal
+// submission, receipt rendering, store setup, and audit verification.
 package verify
 
 import (
@@ -102,6 +100,11 @@ func (r *Runner) Run(ctx context.Context) *VerificationReport {
 			return &VerificationReport{TenantID: r.opts.TenantID, Passed: false, Checks: []CheckResult{{Name: "init_hub", Passed: false, Error: err.Error()}}}
 		}
 		defer hub.Close()
+	}
+	if hub.OSCU.Environment() != oscu.EnvLocal || hub.OSCU.EvidenceSource() != oscu.EvidenceLocalFixture {
+		return &VerificationReport{TenantID: r.opts.TenantID, Passed: false, FailedCnt: 1, Checks: []CheckResult{
+			{Name: "verify_environment", Error: "verification requires the local fixture transport"},
+		}}
 	}
 
 	rep := &VerificationReport{
@@ -212,7 +215,7 @@ func (r *Runner) Run(ctx context.Context) *VerificationReport {
 	var cnErr error
 	if invRes != nil && invRes.Document != nil {
 		cn, err := hub.Engine.IssueCreditNote(ctx, engine.CreditNoteRequest{
-			TenantID: r.opts.TenantID, OriginalDocumentID: invRes.Document.ID, RefundReasonCode: "06",
+			TenantID: r.opts.TenantID, IdempotencyKey: "verify-credit-1", OriginalDocumentID: invRes.Document.ID, RefundReasonCode: "06",
 		})
 		if err != nil || cn.Document.Status != store.StatusAccepted {
 			cnErr = fmt.Errorf("credit note failed: %v", err)

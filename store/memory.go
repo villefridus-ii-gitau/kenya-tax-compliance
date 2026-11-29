@@ -3,38 +3,40 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"sort"
 	"sync"
 )
 
 // MemoryStore is a thread-safe in-memory Store with O(1) indexed lookups.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	counters     map[string]int64
-	sellers      map[string]*SellerConfig
-	docs         map[string]*FiscalDocument
-	docByIdem    map[string]string
-	docByTrd     map[string]string
-	attempts     map[string][]*FiscalAttempt
-	items        map[string]*CatalogItem
-	purchases    []*PurchaseRecord
-	stockMoves   []*StockMovement
-	webhooks     map[string]*WebhookRecord
-	audits       map[string][]*AuditEntry
+	mu         sync.RWMutex
+	fiscalMu   sync.Mutex
+	counters   map[string]int64
+	sellers    map[string]*SellerConfig
+	docs       map[string]*FiscalDocument
+	docByIdem  map[string]string
+	docByTrd   map[string]string
+	attempts   map[string][]*FiscalAttempt
+	items      map[string]*CatalogItem
+	purchases  []*PurchaseRecord
+	stockMoves []*StockMovement
+	webhooks   map[string]*WebhookRecord
+	audits     map[string][]*AuditEntry
 }
 
 // NewMemoryStore creates an initialized in-memory Store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		counters:   make(map[string]int64),
-		sellers:    make(map[string]*SellerConfig),
-		docs:       make(map[string]*FiscalDocument),
-		docByIdem:  make(map[string]string),
-		docByTrd:   make(map[string]string),
-		attempts:   make(map[string][]*FiscalAttempt),
-		items:      make(map[string]*CatalogItem),
-		webhooks:   make(map[string]*WebhookRecord),
-		audits:     make(map[string][]*AuditEntry),
+		counters:  make(map[string]int64),
+		sellers:   make(map[string]*SellerConfig),
+		docs:      make(map[string]*FiscalDocument),
+		docByIdem: make(map[string]string),
+		docByTrd:  make(map[string]string),
+		attempts:  make(map[string][]*FiscalAttempt),
+		items:     make(map[string]*CatalogItem),
+		webhooks:  make(map[string]*WebhookRecord),
+		audits:    make(map[string][]*AuditEntry),
 	}
 }
 
@@ -42,12 +44,32 @@ func (m *MemoryStore) Migrate(context.Context) error { return nil }
 func (m *MemoryStore) Close() error                  { return nil }
 func (m *MemoryStore) DriverInfo() string            { return "memory" }
 
-func (m *MemoryStore) NextInvoiceNumber(_ context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
+func (m *MemoryStore) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
+	return m.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, 0)
+}
+
+func (m *MemoryStore) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	key := tenantID + "\x00" + tin + "\x00" + branchID + "\x00" + deviceSerial
-	m.counters[key]++
-	return m.counters[key], nil
+	current := max(last, m.counters[key])
+	if current == math.MaxInt64 {
+		return 0, ErrCounterExhausted
+	}
+	m.counters[key] = current + 1
+	return current + 1, nil
+}
+
+func (m *MemoryStore) WithFiscalDocuments(ctx context.Context, _ string, fn func(FiscalDocuments) error) error {
+	m.fiscalMu.Lock()
+	defer m.fiscalMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn(m)
 }
 
 func (m *MemoryStore) SaveSeller(_ context.Context, s *SellerConfig) error {
@@ -136,19 +158,29 @@ func (m *MemoryStore) ListDocuments(_ context.Context, f Filter) ([]*FiscalDocum
 		if f.DocumentType != "" && d.DocumentType != f.DocumentType {
 			continue
 		}
+		if f.OriginalDocumentID != "" && d.OriginalDocumentID != f.OriginalDocumentID {
+			continue
+		}
 		if f.From != nil && d.CreatedAt.Before(*f.From) {
 			continue
 		}
 		if f.To != nil && d.CreatedAt.After(*f.To) {
 			continue
 		}
-		out = append(out, cloneDoc(d))
+		out = append(out, d)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
+	out = out[min(max(f.Offset, 0), len(out)):]
 	if f.Limit > 0 && len(out) > f.Limit {
 		out = out[:f.Limit]
+	}
+	for i, d := range out {
+		out[i] = cloneDoc(d)
 	}
 	return out, nil
 }
@@ -286,9 +318,34 @@ func (m *MemoryStore) AppendAudit(_ context.Context, entry *AuditEntry) error {
 	return nil
 }
 
-func (m *MemoryStore) AppendAuditAtomic(_ context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error {
+func (m *MemoryStore) AppendAuditAtomic(ctx context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.appendAudit(entry, assign)
+}
+
+func (m *MemoryStore) AppendWebhookAtomic(ctx context.Context, w *WebhookRecord, entry *AuditEntry, assign func(*AuditEntry) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	k := w.Provider + "\x00" + w.EventKey
+	if _, exists := m.webhooks[k]; exists {
+		return ErrAlreadyExists
+	}
+	if err := m.appendAudit(entry, assign); err != nil {
+		return err
+	}
+	cp := *w
+	m.webhooks[k] = &cp
+	return nil
+}
+
+func (m *MemoryStore) appendAudit(entry *AuditEntry, assign func(*AuditEntry) error) error {
 	list := m.audits[entry.TenantID]
 	entry.Sequence, entry.PrevHash = 1, "GENESIS"
 	if len(list) > 0 {
@@ -339,6 +396,10 @@ func cloneDoc(d *FiscalDocument) *FiscalDocument {
 	cp.RequestSnapshot = append(json.RawMessage(nil), d.RequestSnapshot...)
 	cp.ResponseSnapshot = append(json.RawMessage(nil), d.ResponseSnapshot...)
 	cp.ReceiptSnapshot = append(json.RawMessage(nil), d.ReceiptSnapshot...)
+	if d.AcceptedAt != nil {
+		t := *d.AcceptedAt
+		cp.AcceptedAt = &t
+	}
 	return &cp
 }
 
@@ -347,8 +408,27 @@ func cloneAudit(e *AuditEntry) *AuditEntry {
 	if e.RedactedDetails != nil {
 		cp.RedactedDetails = make(map[string]any, len(e.RedactedDetails))
 		for k, v := range e.RedactedDetails {
-			cp.RedactedDetails[k] = v
+			cp.RedactedDetails[k] = cloneAuditValue(v)
 		}
 	}
 	return &cp
+}
+
+func cloneAuditValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		copy := make(map[string]any, len(value))
+		for key, item := range value {
+			copy[key] = cloneAuditValue(item)
+		}
+		return copy
+	case []any:
+		copy := make([]any, len(value))
+		for i, item := range value {
+			copy[i] = cloneAuditValue(item)
+		}
+		return copy
+	default:
+		return v
+	}
 }

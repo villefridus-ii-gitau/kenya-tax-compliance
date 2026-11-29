@@ -2,11 +2,33 @@ package money
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"testing"
 	"time"
 )
 
+func TestIntegerBoundaries(t *testing.T) {
+	for _, value := range []Money{math.MinInt64, math.MaxInt64} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded Money
+		if err := json.Unmarshal(raw, &decoded); err != nil || decoded != value {
+			t.Fatalf("money %d did not round-trip: %s, %v", value, raw, err)
+		}
+	}
+	if _, err := ParseDecimal("92233720368547758.075", 2); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("rounding past MaxInt64: %v", err)
+	}
+	if got, err := MulDivHalfUpChecked(math.MinInt64, -2, 2); !errors.Is(err, ErrOverflow) || got != math.MaxInt64 {
+		t.Fatalf("overflow returned %d, %v", got, err)
+	}
+	if got, err := MulDivHalfUpChecked(math.MaxInt64, math.MaxInt64, math.MaxInt64); err != nil || got != math.MaxInt64 {
+		t.Fatalf("128-bit product returned %d, %v", got, err)
+	}
+}
 func TestMoneyJSONAndArithmetic(t *testing.T) {
 	// Zoho CPaaS sample: KES 522.00 inclusive at 16% -> 450.00 taxable + 72.00 VAT
 	taxable, vat := ExtractInclusiveTaxHalfUp(52200, 1600)

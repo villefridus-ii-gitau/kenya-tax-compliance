@@ -5,12 +5,16 @@ package nosql
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math"
+	"sort"
 	"sync"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
 )
 
-// CollectionStore is a minimal document-collection interface implemented by MongoDB/DynamoDB/Firestore wrappers.
+// CollectionStore is a minimal document-collection interface. Get must return
+// store.ErrNotFound for missing keys and report other backend failures separately.
 type CollectionStore interface {
 	Put(ctx context.Context, collection, id string, doc []byte) error
 	Get(ctx context.Context, collection, id string) ([]byte, error)
@@ -37,12 +41,24 @@ func (s *Store) Close() error                  { return nil }
 func (s *Store) DriverInfo() string            { return "nosql:" + s.driver }
 
 func (s *Store) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
+	return s.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, 0)
+}
+
+func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := tenantID + "|" + tin + "|" + branchID + "|" + deviceSerial
 	var n int64
 	if raw, err := s.col.Get(ctx, "counters", key); err == nil {
-		_ = json.Unmarshal(raw, &n)
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return 0, err
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return 0, err
+	}
+	n = max(n, last)
+	if n == math.MaxInt64 {
+		return 0, store.ErrCounterExhausted
 	}
 	n++
 	raw, _ := json.Marshal(n)
@@ -63,7 +79,7 @@ func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
 func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerConfig, error) {
 	raw, err := s.col.Get(ctx, "sellers", tenantID)
 	if err != nil {
-		return nil, store.ErrNotFound
+		return nil, err
 	}
 	var out store.SellerConfig
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -83,11 +99,14 @@ func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.FiscalDocument, error) {
 	raw, err := s.col.Get(ctx, "documents", tenantID+"|"+id)
 	if err != nil {
-		return nil, store.ErrNotFound
+		return nil, err
 	}
 	var d store.FiscalDocument
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return nil, err
+	}
+	if d.TenantID != tenantID || d.ID != id {
+		return nil, store.ErrNotFound
 	}
 	return &d, nil
 }
@@ -135,7 +154,23 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Fis
 		if f.Status != "" && d.Status != f.Status {
 			continue
 		}
+		if (f.DocumentType != "" && d.DocumentType != f.DocumentType) ||
+			(f.OriginalDocumentID != "" && d.OriginalDocumentID != f.OriginalDocumentID) ||
+			(f.From != nil && d.CreatedAt.Before(*f.From)) ||
+			(f.To != nil && d.CreatedAt.After(*f.To)) {
+			continue
+		}
 		out = append(out, &d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	out = out[min(max(f.Offset, 0), len(out)):]
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
 	}
 	return out, nil
 }

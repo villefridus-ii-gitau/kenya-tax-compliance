@@ -6,11 +6,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
@@ -72,8 +78,8 @@ Usage:
 
 func runCalc(args []string) error {
 	fs := flag.NewFlagSet("calc", flag.ContinueOnError)
-	price := fs.Float64("price", 0, "unit price in KES")
-	taxCode := fs.String("tax", "B", "KRA tax type (A=Exempt, B=16%, C=Zero-Rated, D=Non-VAT, E=8%)")
+	price := fs.String("price", "0", "unit price in KES")
+	taxCode := fs.String("tax", "B", "KRA tax type (A=Exempt, B=16%, C=Zero-Rated, D=Non-VAT, E=historical 8%)")
 	inclusive := fs.Bool("inclusive", false, "price includes VAT")
 	qty := fs.Int64("qty", 1, "quantity")
 	if err := fs.Parse(args); err != nil {
@@ -83,15 +89,19 @@ func runCalc(args []string) error {
 	if err != nil {
 		return err
 	}
+	priceCents, err := money.ParseDecimal(*price, 2)
+	if err != nil {
+		return err
+	}
 	mode := ktc.PriceExclusive
 	if *inclusive {
 		mode = ktc.PriceInclusive
 	}
 	res, err := ktc.CalculatePrice(ktc.PriceInput{
-		MajorPrice: *price,
-		Quantity:   *qty,
-		TaxType:    tt,
-		PriceMode:  mode,
+		UnitPriceCents: priceCents,
+		Quantity:       *qty,
+		TaxType:        tt,
+		PriceMode:      mode,
 	})
 	if err != nil {
 		return err
@@ -134,7 +144,7 @@ func runGuide(args []string) error {
 
 func runInvoice(args []string) error {
 	fs := flag.NewFlagSet("invoice", flag.ContinueOnError)
-	price := fs.Float64("price", 522.00, "unit price in KES")
+	price := fs.String("price", "522.00", "unit price in KES")
 	taxCode := fs.String("tax", "B", "KRA tax code A-E")
 	inclusive := fs.Bool("inclusive", true, "price includes VAT")
 	qty := fs.Int64("qty", 1, "quantity")
@@ -146,6 +156,10 @@ func runInvoice(args []string) error {
 		return err
 	}
 	tt, err := ktc.NormalizeTaxType(*taxCode)
+	if err != nil {
+		return err
+	}
+	priceCents, err := money.ParseDecimal(*price, 2)
 	if err != nil {
 		return err
 	}
@@ -163,7 +177,7 @@ func runInvoice(args []string) error {
 	res, err := client.QuickInvoice(ctx, ktc.QuickInvoiceRequest{
 		ItemCode:    "3570100F",
 		Description: *desc,
-		PriceCents:  money.FromMajor(*price),
+		PriceCents:  priceCents,
 		Quantity:    *qty,
 		TaxType:     tt,
 		PriceMode:   mode,
@@ -178,7 +192,7 @@ func runInvoice(args []string) error {
 		return err
 	}
 	if *outPath != "" {
-		if err := os.WriteFile(*outPath, data, 0644); err != nil {
+		if err := writeReceiptFile(*outPath, data); err != nil {
 			return err
 		}
 		fmt.Printf("Wrote %s (%d bytes)\n", *outPath, len(data))
@@ -188,13 +202,29 @@ func runInvoice(args []string) error {
 	return nil
 }
 
+func writeReceiptFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".ktc-receipt-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	dialect := fs.String("db-dialect", "", "SQL dialect (sqlite, postgres, mysql)")
-	dsn := fs.String("db-dsn", "", "SQL DSN")
+	dsn := fs.String("db-dsn", "", "SQL DSN (defaults to KTC_DB_DSN)")
 	tenant := fs.String("tenant", "verify-kra", "tenant ID")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *dsn == "" {
+		*dsn = os.Getenv("KTC_DB_DSN")
 	}
 	ctx := context.Background()
 	hub, err := taxhub.New(ctx, taxhub.Config{
@@ -219,20 +249,38 @@ func runVerify(args []string) error {
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:8094", "listen address")
-	authToken := fs.String("auth-token", "", "Bearer auth token for mutations")
+	authToken := fs.String("auth-token", "", "fiscal API Bearer token (defaults to KTC_API_AUTH_TOKEN)")
 	dialect := fs.String("db-dialect", "", "SQL dialect (sqlite, postgres, mysql)")
-	dsn := fs.String("db-dsn", "", "SQL DSN")
+	dsn := fs.String("db-dsn", "", "SQL DSN (defaults to KTC_DB_DSN)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	ctx := context.Background()
+	if *authToken == "" {
+		*authToken = os.Getenv("KTC_API_AUTH_TOKEN")
+	}
+	if *dsn == "" {
+		*dsn = os.Getenv("KTC_DB_DSN")
+	}
+	host, _, err := net.SplitHostPort(*addr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	// A numeric loopback address guarantees the local listener stays local.
+	ip, _ := netip.ParseAddr(host)
+	local := ip.IsLoopback()
+	hasToken := strings.TrimSpace(*authToken) != ""
+	if !local && !hasToken {
+		return errors.New("a non-loopback listener requires an API auth token")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	hub, err := taxhub.New(ctx, taxhub.Config{
 		Dialect:                       ktc.Dialect(*dialect),
 		DSN:                           *dsn,
 		AutoMigrate:                   *dsn != "",
 		Environment:                   ktc.EnvLocal,
 		APIAuthToken:                  *authToken,
-		AllowUnauthenticatedMutations: *authToken == "",
+		AllowUnauthenticatedMutations: local && !hasToken,
 	})
 	if err != nil {
 		return err
@@ -241,16 +289,33 @@ func runServe(args []string) error {
 
 	srv := api.NewServerWithOptions(hub, api.ServerOptions{
 		VerifyFunc: func(vctx context.Context) (any, error) {
-			return verify.NewRunner(verify.Options{Hub: hub}).Run(vctx), nil
+			return verify.NewRunner(verify.Options{}).Run(vctx), nil
 		},
 	})
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      90 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	fmt.Printf("Kenya Tax Compliance Studio listening on http://%s/ui/\n", *addr)
-	return httpSrv.ListenAndServe()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- httpSrv.ListenAndServe() }()
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			_ = httpSrv.Close()
+			return err
+		}
+		return nil
+	}
 }
 
 func runRoutes(args []string) error {

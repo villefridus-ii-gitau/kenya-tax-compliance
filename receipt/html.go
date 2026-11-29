@@ -46,7 +46,7 @@ var htmlReceiptTmpl = template.Must(template.New("kra_receipt").Funcs(template.F
 </head>
 <body>
 <div class="sheet">
-  {{if .Data.IsLocalFixture}}<div class="banner fixture">LOCAL FIXTURE — SIMULATED eTIMS EVIDENCE (NOT OFFICIAL KRA ACCEPTANCE)</div>{{else if not .HasSCU}}<div class="banner pending">PLATFORM PAYMENT RECEIPT — NOT A KRA TAX INVOICE</div>{{end}}
+  {{if .Fixture}}<div class="banner fixture">{{.Fixture}}</div>{{else if not .HasSCU}}<div class="banner pending">{{.Title}}</div>{{end}}
   <div class="top">
     <div><strong>KENYA TAX COMPLIANCE</strong></div>
     <div class="seller">
@@ -148,15 +148,17 @@ func RenderHTML(data ReceiptData) (string, error) {
 	}
 	var buf bytes.Buffer
 	err := htmlReceiptTmpl.Execute(&buf, struct {
-		Title  string
-		HasSCU bool
-		Data   ReceiptData
-		QRSVG  template.HTML
+		Title   string
+		HasSCU  bool
+		Fixture string
+		Data    ReceiptData
+		QRSVG   template.HTML
 	}{
-		Title:  data.displayTitle(),
-		HasSCU: data.HasCompleteSCU(),
-		Data:   data,
-		QRSVG:  qrSVG,
+		Title:   data.displayTitle(),
+		HasSCU:  data.HasCompleteSCU(),
+		Fixture: data.fixtureLabel(),
+		Data:    data,
+		QRSVG:   qrSVG,
 	})
 	if err != nil {
 		return "", err

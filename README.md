@@ -1,8 +1,8 @@
 # kenya-tax-compliance
 
-A modular, pure-Go (`CGO_ENABLED=0`), portable library, HTTP API, CLI, embedded Studio UI, and polyglot SDK suite for **Kenyan KRA Tax Compliance & eTIMS OSCU v2.0**.
+A pure-Go library for Kenyan VAT calculations, eTIMS OSCU integration, and receipt rendering. Embed it in a Go application or use the HTTP API with the Go, Python, or TypeScript SDK. The CLI and Studio include a local simulator for development.
 
-Give it a price and a KRA tax code (`A`–`E`) — or ask `SuggestTax` what tax applies to any good or service — and it calculates exact `ROUND_HALF_UP` integer-cent totals, handles all **21 KRA eTIMS OSCU v2.0 endpoints**, manages idempotent numbering & reconciliation, fires signed callbacks/webhooks, and generates **print-ready KRA Tax Invoices & Receipts** (A4 PDF, HTML+SVG QR, Thermal 80mm/58mm, ESC/POS binary, and QR PNG/SVG).
+The module requires Go 1.26 or later. Build deployments with the latest security patch of a supported Go release. The examples use integer cents for amounts and work with `CGO_ENABLED=0`. [Go release history](https://go.dev/doc/devel/release)
 
 ## 30-Second Quick Start
 
@@ -43,26 +43,21 @@ func main() {
 
 ## Core Capabilities
 
-- **Exact Kenyan Tax Calculators (`tax/`)**:
-  - **VAT Categories (`A`–`E`)**: `A` Exempt (0%, no input claim), `B` Standard (16%), `C` Zero-Rated (0%, input claimable), `D` Non-VAT (0%), `E` Reduced (8%).
-  - **All Major Kenyan Statutory Taxes**: Withholding Tax (`WHT`), 2% Withholding VAT (`WHVAT`), 1.5% Turnover Tax (`TOT`), 7.5% Monthly Rental Income (`MRI`), Excise Duty, 2% Catering & Tourism Development Levy (`CTDL`), 3% Significant Economic Presence Tax (`SEPT`), Monthly `PAYE` + `NSSF` + 2.75% `SHIF` + 1.5% `Housing Levy`, Customs Import Duties (`Duty + Excise + 2.5% IDF + 2.0% RDL + 16% Import VAT`), `CIT` (30%/37.5%), and `CGT` (15%).
-  - **Customizable `tax.Policy`**: Override any rate for future Finance Acts without modifying library code.
-  - **Smart Tax Guide & Classifier (`SuggestTax`, `AllTaxGuides`, `VATScheduleItems`)**: Plain-English guidance on what is Exempt vs Zero-Rated vs 16% Standard VAT, plus extra applicable levies.
-- **Complete KRA eTIMS OSCU v2.0 Client & Local Simulator (`oscu/`)**:
-  - All **21 OSCU v2.0 endpoints** (`/selectInitOsdcInfo`, `/selectCodeList`, `/selectItemClsList`, `/selectBhfList`, `/selectNoticeList`, `/selectCustomer`, `/saveBhfCustomer`, `/saveBhfUser`, `/saveBhfInsurance`, `/saveItem`, `/selectItemList`, `/saveItemComposition`, `/selectImportItemList`, `/updateImportItem`, `/saveTrnsSalesOsdc`, `/selectTrnsSalesList`, `/selectTrnsPurchaseSalesList`, `/insertTrnsPurchase`, `/selectStockMoveList`, `/insertStockIO`, `/saveStockMaster` + gated recovery `/selectTrnsSalesOsdc`).
-- **Print-Ready KRA Receipts & Tax Invoices (`receipt/`)**:
-  - A4 **PDF**, **HTML** (with inline SVG QR), **Thermal 80mm / 58mm**, **ESC/POS** binary commands (with native `GS ( k` QR code), and **QR PNG / SVG / Unicode**.
-  - Enforces **evidence truthfulness**: unaccepted documents render as `PAYMENT RECEIPT (NOT A TAX INVOICE)`; local simulator outputs carry a visible `LOCAL FIXTURE` banner.
-- **Pluggable Persistence, Security & Audit (`store/`, `audit/`, `redaction/`)**:
-  - Memory, pure-Go SQL (`SQLite`, `PostgreSQL`, `MySQL`, `SQL Server`, `Oracle`) with `ktc_` table prefix for shared DBs, `SplitStore` for isolated audit DBs, and `NoSQL` adapter.
-  - Tamper-evident per-tenant SHA-256 audit chain with automatic `cmcKey` & PII redaction.
-  - Fail-closed Bearer API auth, fail-closed HMAC-SHA256 webhooks, TLS 1.2+ minimum, redirect refusal, and zero `cmcKey` persistence.
+- VAT and invoice calculations use integer cents and round half up. The tax guide describes the bundled statutory presets and their applicable periods. [Tax guide](docs/kenya-tax-guide.md)
+- The fiscal engine persists numbered submissions before contacting OSCU. It supports idempotency keys, credit-note balance reservations, and operator reconciliation of uncertain outcomes. [OSCU endpoints](docs/oscu-v2-endpoints.md)
+- Render A4 PDF, HTML, 80 mm and 58 mm thermal text, ESC/POS, and verification QR codes. Local and sandbox receipts carry visible fixture labels. [Receipts and printing](docs/receipts-and-printing.md)
+- Use SQLite, PostgreSQL, or MySQL through `database/sql`, including a host application's existing connection pool. Fiscal HTTP routes require authorization, and audit records form a per-tenant hash chain. [Architecture and persistence](docs/architecture.md)
+
+## Integrating with an application
+
+Use the [getting-started guide](docs/getting-started.md) for imports, shared SQL pools, HTTP mounting, and SDK installation. Live operation requires an initialized eTIMS device, persistent storage, and completion of KRA's integration process for the deployment. [Production and security](docs/production-and-security.md) · [KRA eTIMS integration](https://www.kra.go.ke/business/etims-electronic-tax-invoice-management-system/learn-about-etims/etims-system-to-system-integration)
 
 ## Developing & Verifying
 
 ```bash
 go vet ./...
 go test -race -cover ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 go build -o bin/kenya-tax-compliance ./cli
 ./bin/kenya-tax-compliance verify --db-dialect sqlite --db-dsn ./tax.db --tenant demo
 ./bin/kenya-tax-compliance serve --addr 127.0.0.1:8094

@@ -11,11 +11,14 @@ import (
 
 // GenerateQRPNG renders a KRA verification QR code as PNG bytes.
 func GenerateQRPNG(payload string, sizePx int) ([]byte, error) {
-	if strings.TrimSpace(payload) == "" {
-		return nil, errors.New("QR payload is required")
+	if err := validateQRPayload(payload); err != nil {
+		return nil, err
 	}
 	if sizePx <= 0 {
 		sizePx = 220
+	}
+	if sizePx > 2048 {
+		return nil, errors.New("QR PNG size cannot exceed 2048 pixels")
 	}
 	return qrcode.Encode(payload, qrcode.Medium, sizePx)
 }
@@ -31,11 +34,14 @@ func GenerateQRPNGDataURL(payload string, sizePx int) (string, error) {
 
 // GenerateQRSVG renders a crisp vector SVG QR code suitable for HTML/browser printing.
 func GenerateQRSVG(payload string, modulePx int) (string, error) {
-	if strings.TrimSpace(payload) == "" {
-		return "", errors.New("QR payload is required")
+	if err := validateQRPayload(payload); err != nil {
+		return "", err
 	}
 	if modulePx <= 0 {
 		modulePx = 4
+	}
+	if modulePx > 32 {
+		return "", errors.New("SVG QR module size cannot exceed 32 pixels")
 	}
 	q, err := qrcode.New(payload, qrcode.Medium)
 	if err != nil {
@@ -62,8 +68,8 @@ func GenerateQRSVG(payload string, modulePx int) (string, error) {
 
 // GenerateQRASCII renders a QR code as ASCII "##" / "  " lines.
 func GenerateQRASCII(payload string) (string, error) {
-	if strings.TrimSpace(payload) == "" {
-		return "", errors.New("QR payload is required")
+	if err := validateQRPayload(payload); err != nil {
+		return "", err
 	}
 	q, err := qrcode.New(payload, qrcode.Medium)
 	if err != nil {
@@ -74,8 +80,8 @@ func GenerateQRASCII(payload string) (string, error) {
 
 // GenerateQRUnicode renders a compact half-block Unicode QR code for terminal/thermal preview.
 func GenerateQRUnicode(payload string) (string, error) {
-	if strings.TrimSpace(payload) == "" {
-		return "", errors.New("QR payload is required")
+	if err := validateQRPayload(payload); err != nil {
+		return "", err
 	}
 	q, err := qrcode.New(payload, qrcode.Medium)
 	if err != nil {
@@ -104,4 +110,14 @@ func GenerateQRUnicode(payload string) (string, error) {
 		b.WriteByte('\n')
 	}
 	return b.String(), nil
+}
+
+func validateQRPayload(payload string) error {
+	if len(payload) > 4096 {
+		return errors.New("QR payload exceeds 4096 bytes")
+	}
+	if strings.TrimSpace(payload) == "" {
+		return errors.New("QR payload is required")
+	}
+	return nil
 }

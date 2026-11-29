@@ -136,6 +136,9 @@ func (d ReceiptData) ValidateForTaxInvoice() error {
 }
 
 func (d ReceiptData) displayTitle() string {
+	if !d.HasCompleteSCU() && d.Kind == KindCreditNote {
+		return "UNCONFIRMED CREDIT NOTE"
+	}
 	if !d.HasCompleteSCU() && d.Kind == KindReceipt {
 		return "PAYMENT RECEIPT (NOT A TAX INVOICE)"
 	}
@@ -143,4 +146,14 @@ func (d ReceiptData) displayTitle() string {
 		return string(KindReceipt)
 	}
 	return string(d.Kind)
+}
+
+func (d ReceiptData) fixtureLabel() string {
+	if d.IsLocalFixture {
+		return "LOCAL FIXTURE - SIMULATED eTIMS EVIDENCE"
+	}
+	if d.EvidenceSource == oscu.EvidenceSandbox {
+		return "KRA SANDBOX - TEST EVIDENCE"
+	}
+	return ""
 }

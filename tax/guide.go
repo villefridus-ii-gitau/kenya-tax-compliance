@@ -2,6 +2,7 @@ package tax
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -54,7 +55,7 @@ var taxGuides = []TaxGuideEntry{
 		Code:           "VAT",
 		Name:           "Value Added Tax (VAT)",
 		Category:       "Consumption Tax",
-		RateSummary:    "16% Standard (B), 0% Zero-Rated (C), 0% Exempt (A), 0% Non-VAT (D), 8% Reduced (E)",
+		RateSummary:    "16% general (B), 0% zero-rated (C), exempt (A), outside scope (D). Code E represents the historical 8% rate.",
 		Threshold:      "KES 5,000,000 annual taxable turnover (mandatory); voluntary registration allowed; digital services have no threshold.",
 		LegalBasis:     "VAT Act, 2013 (as amended by Finance Acts)",
 		FilingDeadline: "20th day of the following month on KRA iTax (VAT3 return)",
@@ -107,20 +108,20 @@ var taxGuides = []TaxGuideEntry{
 		LegalBasis:     "Income Tax Act; SHIF Act; Affordable Housing Act; Tax Laws (Amendment) Act 2024",
 		FilingDeadline: "9th day of the following month",
 		ETIMSRequired:  false,
-		Summary:        "Employers deduct PAYE, SHIF, NSSF, and Housing Levy monthly. SHIF and Housing Levy are allowable deductions against taxable income.",
+		Summary:        "The bundled estimate uses the KES 72,000 NSSF cap. NSSF Year 4 increased the cap to KES 108,000 from February 2026.",
 		Examples:       []string{"Monthly salaried staff", "Executive payroll"},
 	},
 	{
 		Code:           "EXCISE",
 		Name:           "Excise Duty",
 		Category:       "Specific Consumption Tax",
-		RateSummary:    "15% telecom/mobile money fees, 20% bank fees & betting, plus specific rates on beverages/tobacco/cosmetics.",
+		RateSummary:    "Rates depend on the excisable good or service. KRA's 2026 guidance applies 5% to betting and gaming deposits.",
 		Threshold:      "Applies to excisable goods manufactured/imported or excisable services.",
 		LegalBasis:     "Excise Duty Act, 2015",
 		FilingDeadline: "20th day of the following month",
 		ETIMSRequired:  true,
-		Summary:        "Charged on excisable goods/services; 16% VAT is calculated on the excise-inclusive base.",
-		Examples:       []string{"M-Pesa / mobile money transfer fees", "Airtime & data", "Bottled water & alcoholic drinks"},
+		Summary:        "Use the applicable excise rate and tax base. The bundled betting and gaming presets use historical assumptions.",
+		Examples:       []string{"Mobile money transfer fees", "Airtime and data", "Alcoholic drinks"},
 	},
 	{
 		Code:           "TOURISM",
@@ -174,12 +175,12 @@ var taxGuides = []TaxGuideEntry{
 		Code:           "CIT_CGT",
 		Name:           "Corporate Income Tax (CIT) & Capital Gains Tax (CGT)",
 		Category:       "Direct Tax",
-		RateSummary:    "CIT: 30% resident, 37.5% non-resident branch; CGT: 15% on net gain.",
+		RateSummary:    "CIT is generally 30% for resident companies and Kenyan permanent establishments from income year 2024. The general CGT rate is 15%.",
 		Threshold:      "CIT on annual taxable corporate profit; CGT on transfer of Kenyan property/shares.",
 		LegalBasis:     "Income Tax Act",
 		FilingDeadline: "CIT: 6 months after financial year-end; CGT: upon transfer",
 		ETIMSRequired:  false,
-		Summary:        "Annual corporate profit tax and asset disposal gain tax.",
+		Summary:        "The bundled non-resident CIT helper retains the older 37.5% branch rate. Repatriated income follows separate rules.",
 		Examples:       []string{"Limited company annual return", "Sale of land or unlisted shares"},
 	},
 }
@@ -213,13 +214,15 @@ var vatScheduleCatalog = []ScheduleItem{
 	{Name: "Non-VAT Registered SME (< KES 5M Turnover) / Salaries / Statutory Fines", Category: "Out of VAT Scope", TaxType: TaxNonVAT, RatePercent: "0%", InputVATRecoverable: false, LegalSchedule: "VAT Act (Out of Scope)", ItemClassHint: "80111600", Notes: "Transactions outside VAT scope (non-VAT-registered SMEs, salaries, statutory fines, pure disbursements).", Keywords: []string{"salary", "wages", "fine", "penalty", "disbursement", "non-vat", "non vat", "unregistered"}},
 
 	// Code E: Reduced 8%
-	{Name: "Special / Legacy 8% VAT Bucket", Category: "Special Rate", TaxType: TaxReduced, RatePercent: "8%", InputVATRecoverable: true, LegalSchedule: "KRA eTIMS Code Class 04 (Code E)", ItemClassHint: "15100000", Notes: "Retained in KRA OSCU Code Class 04 for special/legacy 8% supplies.", Keywords: []string{"8%", "reduced rate"}},
+	{Name: "Historical 8% VAT Rate", Category: "Historical rate", TaxType: TaxReduced, RatePercent: "8%", InputVATRecoverable: true, LegalSchedule: "Former petroleum VAT rate under the VAT Act", ItemClassHint: "15100000", Notes: "The 8% petroleum VAT rate was deleted from 1 July 2023.", Keywords: []string{"8%", "reduced rate"}},
 }
 
 // AllTaxGuides returns all documented Kenyan statutory tax heads.
 func AllTaxGuides() []TaxGuideEntry {
-	out := make([]TaxGuideEntry, len(taxGuides))
-	copy(out, taxGuides)
+	out := slices.Clone(taxGuides)
+	for i := range out {
+		out[i].Examples = slices.Clone(out[i].Examples)
+	}
 	return out
 }
 
@@ -228,8 +231,8 @@ func GetTaxGuide(code string) (*TaxGuideEntry, error) {
 	c := strings.ToUpper(strings.TrimSpace(code))
 	for _, g := range taxGuides {
 		if g.Code == c {
-			cp := g
-			return &cp, nil
+			g.Examples = slices.Clone(g.Examples)
+			return &g, nil
 		}
 	}
 	return nil, fmt.Errorf("unknown Kenyan tax guide code %q", code)
@@ -245,6 +248,7 @@ func SearchTaxGuide(query string) []TaxGuideEntry {
 	for _, g := range taxGuides {
 		hay := strings.ToLower(g.Code + " " + g.Name + " " + g.Category + " " + g.Summary + " " + strings.Join(g.Examples, " "))
 		if strings.Contains(hay, q) {
+			g.Examples = slices.Clone(g.Examples)
 			out = append(out, g)
 		}
 	}
@@ -256,6 +260,8 @@ func VATScheduleItems(taxType TaxType) []ScheduleItem {
 	var out []ScheduleItem
 	for _, item := range vatScheduleCatalog {
 		if taxType == "" || item.TaxType == taxType {
+			item.ExtraLevies = slices.Clone(item.ExtraLevies)
+			item.Keywords = slices.Clone(item.Keywords)
 			out = append(out, item)
 		}
 	}
@@ -359,7 +365,7 @@ func SuggestTax(query string) []TaxSuggestion {
 			InputVATRecoverable: m.item.InputVATRecoverable,
 			LegalSchedule:       m.item.LegalSchedule,
 			ItemClassHint:       m.item.ItemClassHint,
-			ExtraLevies:         m.item.ExtraLevies,
+			ExtraLevies:         slices.Clone(m.item.ExtraLevies),
 			Explanation:         m.item.Notes,
 			Confidence:          conf,
 			Disclaimer:          disclaimer,

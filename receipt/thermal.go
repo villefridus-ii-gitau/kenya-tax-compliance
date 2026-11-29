@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
 )
@@ -14,9 +16,7 @@ func RenderThermalText(data ReceiptData, cols int) (string, error) {
 	if cols <= 0 {
 		cols = 48
 	}
-	if cols < 28 {
-		cols = 28
-	}
+	cols = min(max(cols, 28), 96)
 	sep := strings.Repeat("-", cols)
 	dsep := strings.Repeat("=", cols)
 
@@ -30,8 +30,8 @@ func RenderThermalText(data ReceiptData, cols int) (string, error) {
 	}
 	b.WriteString(dsep + "\n")
 	writeCenter(&b, data.displayTitle(), cols)
-	if data.IsLocalFixture {
-		writeCenter(&b, "** LOCAL FIXTURE - NOT KRA **", cols)
+	if label := data.fixtureLabel(); label != "" {
+		writeCenter(&b, label, cols)
 	}
 	b.WriteString(sep + "\n")
 	b.WriteString(kvLine("Invoice#:", data.Metadata.InvoiceNumber, cols) + "\n")
@@ -45,7 +45,7 @@ func RenderThermalText(data ReceiptData, cols int) (string, error) {
 	b.WriteString(sep + "\n")
 
 	for _, l := range data.Lines {
-		b.WriteString(truncateStr(l.Description, cols) + "\n")
+		b.WriteString(truncateStr(printableLine(l.Description), cols) + "\n")
 		left := fmt.Sprintf("  %s x %s [%s]", l.QtyDisplay, money.FormatAmount(l.RateCents), l.TaxCode)
 		right := money.FormatAmount(l.AmountCents)
 		b.WriteString(kvLine(left, right, cols) + "\n")
@@ -71,13 +71,13 @@ func RenderThermalText(data ReceiptData, cols int) (string, error) {
 		b.WriteString(kvLine("SCU Date:", data.SCU.DateBySCU, cols) + "\n")
 		b.WriteString(kvLine("CU No:", data.SCU.ControlUnitNumber, cols) + "\n")
 		b.WriteString(kvLine("CU Inv:", data.SCU.ControlUnitInvoiceNo, cols) + "\n")
-		b.WriteString("Internal: " + data.SCU.InternalData + "\n")
-		b.WriteString("Sign:     " + data.SCU.ReceiptSignature + "\n")
+		b.WriteString("Internal: " + printableLine(data.SCU.InternalData) + "\n")
+		b.WriteString("Sign:     " + printableLine(data.SCU.ReceiptSignature) + "\n")
 		if data.SCU.VerificationURL != "" {
 			if qr, err := GenerateQRUnicode(data.SCU.VerificationURL); err == nil {
 				b.WriteString("\n" + qr)
 			}
-			b.WriteString(data.SCU.QRHint + "\n")
+			b.WriteString(printableLine(data.SCU.QRHint) + "\n")
 		}
 	}
 	b.WriteString(dsep + "\n")
@@ -92,18 +92,29 @@ func RenderESCPOS(data ReceiptData, cols int) ([]byte, error) {
 	if cols <= 0 {
 		cols = 48
 	}
+	cols = min(max(cols, 28), 96)
+	if data.SCU != nil && len(data.SCU.VerificationURL) > 2331 {
+		return nil, fmt.Errorf("ESC/POS QR payload exceeds 2331 bytes")
+	}
 	var buf bytes.Buffer
+	line := func(value string) {
+		buf.WriteString(printableLine(value))
+		buf.WriteByte('\n')
+	}
 	// ESC @ (Initialize printer)
 	buf.Write([]byte{0x1B, 0x40})
 	// Center + Bold + Double height
 	buf.Write([]byte{0x1B, 0x61, 0x01, 0x1B, 0x45, 0x01, 0x1D, 0x21, 0x01})
-	buf.WriteString(firstNonEmpty(data.Seller.LegalName, "SELLER") + "\n")
+	line(firstNonEmpty(data.Seller.LegalName, "SELLER"))
 	buf.Write([]byte{0x1D, 0x21, 0x00, 0x1B, 0x45, 0x00})
 	if data.Seller.PIN != "" {
-		buf.WriteString("PIN: " + data.Seller.PIN + "\n")
+		line("PIN: " + data.Seller.PIN)
 	}
 	buf.Write([]byte{0x1B, 0x45, 0x01})
-	buf.WriteString(data.displayTitle() + "\n")
+	line(data.displayTitle())
+	if label := data.fixtureLabel(); label != "" {
+		line(label)
+	}
 	buf.Write([]byte{0x1B, 0x45, 0x00, 0x1B, 0x61, 0x00})
 
 	sep := strings.Repeat("-", cols) + "\n"
@@ -112,7 +123,7 @@ func RenderESCPOS(data ReceiptData, cols int) ([]byte, error) {
 	buf.WriteString(kvLine("Date:", data.Metadata.InvoiceDate, cols) + "\n")
 	buf.WriteString(sep)
 	for _, l := range data.Lines {
-		buf.WriteString(truncateStr(l.Description, cols) + "\n")
+		line(truncateStr(printableLine(l.Description), cols))
 		left := fmt.Sprintf(" %s x %s [%s]", l.QtyDisplay, money.FormatAmount(l.RateCents), l.TaxCode)
 		buf.WriteString(kvLine(left, money.FormatAmount(l.AmountCents), cols) + "\n")
 	}
@@ -129,11 +140,11 @@ func RenderESCPOS(data ReceiptData, cols int) ([]byte, error) {
 		buf.Write([]byte{0x1B, 0x61, 0x01, 0x1B, 0x45, 0x01})
 		buf.WriteString("KRA SCU INFORMATION\n")
 		buf.Write([]byte{0x1B, 0x45, 0x00, 0x1B, 0x61, 0x00})
-		buf.WriteString("SCU Date: " + data.SCU.DateBySCU + "\n")
-		buf.WriteString("CU No:    " + data.SCU.ControlUnitNumber + "\n")
-		buf.WriteString("CU Inv:   " + data.SCU.ControlUnitInvoiceNo + "\n")
-		buf.WriteString("Internal: " + data.SCU.InternalData + "\n")
-		buf.WriteString("Sign:     " + data.SCU.ReceiptSignature + "\n")
+		line("SCU Date: " + data.SCU.DateBySCU)
+		line("CU No:    " + data.SCU.ControlUnitNumber)
+		line("CU Inv:   " + data.SCU.ControlUnitInvoiceNo)
+		line("Internal: " + data.SCU.InternalData)
+		line("Sign:     " + data.SCU.ReceiptSignature)
 		if data.SCU.VerificationURL != "" {
 			buf.Write([]byte{0x1B, 0x61, 0x01})
 			writeESCPOSQR(&buf, data.SCU.VerificationURL)
@@ -165,8 +176,8 @@ func writeESCPOSQR(buf *bytes.Buffer, payload string) {
 }
 
 func writeCenter(b *strings.Builder, s string, cols int) {
-	s = truncateStr(strings.TrimSpace(s), cols)
-	pad := (cols - len(s)) / 2
+	s = truncateStr(strings.TrimSpace(printableLine(s)), cols)
+	pad := (cols - utf8.RuneCountInString(s)) / 2
 	if pad > 0 {
 		b.WriteString(strings.Repeat(" ", pad))
 	}
@@ -174,14 +185,25 @@ func writeCenter(b *strings.Builder, s string, cols int) {
 }
 
 func kvLine(left, right string, cols int) string {
-	space := cols - len(left) - len(right)
+	left, right = printableLine(left), printableLine(right)
+	rightWidth := utf8.RuneCountInString(right)
+	space := cols - utf8.RuneCountInString(left) - rightWidth
 	if space < 1 {
-		maxL := cols - len(right) - 1
+		maxL := cols - rightWidth - 1
 		if maxL < 1 {
 			return truncateStr(left+" "+right, cols)
 		}
 		left = truncateStr(left, maxL)
-		space = cols - len(left) - len(right)
+		space = cols - utf8.RuneCountInString(left) - rightWidth
 	}
 	return left + strings.Repeat(" ", space) + right
+}
+
+func printableLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
 }

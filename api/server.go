@@ -3,14 +3,18 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"mime"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
@@ -24,23 +28,31 @@ import (
 )
 
 const (
-	defaultMaxRequestBodyBytes int64 = 1 << 20 // 1 MiB
-	maxSafeRequestBodyBytes    int64 = math.MaxInt64 - 1
+	defaultMaxRequestBodyBytes int64 = 1 << 20  // 1 MiB
+	maxConfiguredBodyBytes     int64 = 32 << 20 // 32 MiB
 )
 
 // MountOptions controls attaching the API to a host *http.ServeMux.
 type MountOptions struct {
-	Prefix              string
-	Middleware          func(http.Handler) http.Handler
-	MaxRequestBodyBytes int64
-	VerifyFunc          func(context.Context) (any, error)
+	Prefix                 string
+	Middleware             func(http.Handler) http.Handler
+	TrustHostAuthorization bool
+	ResolveTenant          func(*http.Request) (string, error)
+	MaxRequestBodyBytes    int64
+	VerifyFunc             func(context.Context) (any, error)
 }
 
 // ServerOptions configures a standalone Server.
 type ServerOptions struct {
 	MaxRequestBodyBytes int64
 	Middleware          func(http.Handler) http.Handler
-	VerifyFunc          func(context.Context) (any, error)
+	// TrustHostAuthorization lets Middleware supply authentication and authorization.
+	// It has effect only when Middleware is configured.
+	TrustHostAuthorization bool
+	// ResolveTenant binds fiscal requests to an authenticated tenant. A denial
+	// or an explicit tenant elsewhere in the request that differs returns 403.
+	ResolveTenant func(*http.Request) (string, error)
+	VerifyFunc    func(context.Context) (any, error)
 }
 
 // Server is the HTTP/JSON handler for Kenya Tax Compliance.
@@ -61,9 +73,7 @@ func NewServerWithOptions(hub *taxhub.TaxHub, opts ServerOptions) *Server {
 	if opts.MaxRequestBodyBytes <= 0 {
 		opts.MaxRequestBodyBytes = defaultMaxRequestBodyBytes
 	}
-	if opts.MaxRequestBodyBytes > maxSafeRequestBodyBytes {
-		opts.MaxRequestBodyBytes = maxSafeRequestBodyBytes
-	}
+	opts.MaxRequestBodyBytes = min(opts.MaxRequestBodyBytes, maxConfiguredBodyBytes)
 	s := &Server{Hub: hub, mux: http.NewServeMux(), opts: opts}
 	s.registerRoutes()
 	var h http.Handler = s.mux
@@ -86,9 +96,11 @@ func Mount(mux *http.ServeMux, hub *taxhub.TaxHub, opts MountOptions) (srv *Serv
 		return nil, err
 	}
 	srv = NewServerWithOptions(hub, ServerOptions{
-		Middleware:          opts.Middleware,
-		MaxRequestBodyBytes: opts.MaxRequestBodyBytes,
-		VerifyFunc:          opts.VerifyFunc,
+		Middleware:             opts.Middleware,
+		TrustHostAuthorization: opts.TrustHostAuthorization,
+		ResolveTenant:          opts.ResolveTenant,
+		MaxRequestBodyBytes:    opts.MaxRequestBodyBytes,
+		VerifyFunc:             opts.VerifyFunc,
 	})
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	defer func() {
@@ -105,117 +117,214 @@ func Mount(mux *http.ServeMux, hub *taxhub.TaxHub, opts MountOptions) (srv *Serv
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.Hub == nil || s.Hub.Store == nil || s.Hub.Engine == nil {
+	if s == nil || s.Hub == nil || s.Hub.Store == nil || s.Hub.Engine == nil ||
+		s.Hub.OSCU == nil || s.Hub.Policy == nil || s.Hub.Audit == nil || s.handler == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "tax server is not configured")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	s.handler.ServeHTTP(w, r)
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc(routes.PathHealth, s.handleHealth)
-	s.mux.HandleFunc(routes.PathRoutes, s.handleRoutes)
-	s.mux.HandleFunc(routes.PathReadiness, s.handleReadiness)
-	s.mux.HandleFunc(routes.PathVerifyRun, s.requireAuth(s.handleVerifyRun))
+	public := func(path string, h http.HandlerFunc, methods ...string) {
+		s.mux.HandleFunc(path, allowMethods(h, methods...))
+	}
+	private := func(path string, h http.HandlerFunc, methods ...string) {
+		public(path, s.requireAuth(h), methods...)
+	}
+	public(routes.PathHealth, s.handleHealth, http.MethodGet)
+	public(routes.PathRoutes, s.handleRoutes, http.MethodGet)
+	private(routes.PathReadiness, s.handleReadiness, http.MethodGet)
+	private(routes.PathVerifyRun, s.handleVerifyRun, http.MethodPost)
 
-	s.mux.HandleFunc(routes.PathTaxCalculate, s.handleTaxCalculate)
-	s.mux.HandleFunc(routes.PathTaxInvoiceCalc, s.handleTaxInvoiceCalc)
-	s.mux.HandleFunc(routes.PathTaxSuggest, s.handleTaxSuggest)
-	s.mux.HandleFunc(routes.PathTaxGuide, s.handleTaxGuide)
-	s.mux.HandleFunc(routes.PathTaxSchedules, s.handleTaxSchedules)
-	s.mux.HandleFunc(routes.PathTaxStatutory, s.handleTaxStatutory)
+	public(routes.PathTaxCalculate, s.handleTaxCalculate, http.MethodPost)
+	public(routes.PathTaxInvoiceCalc, s.handleTaxInvoiceCalc, http.MethodPost)
+	public(routes.PathTaxSuggest, s.handleTaxSuggest, http.MethodGet)
+	public(routes.PathTaxGuide, s.handleTaxGuide, http.MethodGet)
+	public(routes.PathTaxSchedules, s.handleTaxSchedules, http.MethodGet)
+	public(routes.PathTaxStatutory, s.handleTaxStatutory, http.MethodPost)
 
-	s.mux.HandleFunc(routes.PathSellers, s.requireAuth(s.handleSellers))
-	s.mux.HandleFunc(routes.PathDeviceInit, s.requireAuth(s.handleDeviceInit))
-	s.mux.HandleFunc(routes.PathInvoices, s.handleInvoices)
-	s.mux.HandleFunc(routes.PathInvoices+"/", s.handleInvoiceSubpath)
-	s.mux.HandleFunc(routes.PathCreditNotes, s.requireAuth(s.handleCreditNotes))
-	s.mux.HandleFunc(routes.PathVATReturn, s.handleVATReturn)
+	private(routes.PathSellers, s.handleSellers, http.MethodPost)
+	private(routes.PathDeviceInit, s.handleDeviceInit, http.MethodPost)
+	private(routes.PathInvoices, s.handleInvoices, http.MethodGet, http.MethodPost)
+	s.mux.HandleFunc(routes.PathInvoices+"/", s.requireAuth(s.handleInvoiceSubpath))
+	private(routes.PathCreditNotes, s.handleCreditNotes, http.MethodPost)
+	private(routes.PathVATReturn, s.handleVATReturn, http.MethodGet)
 
-	s.mux.HandleFunc(routes.PathOSCUCodeList, s.handleOSCUCodeList)
-	s.mux.HandleFunc(routes.PathOSCUItemClasses, s.handleOSCUItemClasses)
-	s.mux.HandleFunc(routes.PathOSCUBranches, s.handleOSCUBranches)
-	s.mux.HandleFunc(routes.PathOSCUNotices, s.handleOSCUNotices)
-	s.mux.HandleFunc(routes.PathOSCUCustomer, s.handleOSCUCustomer)
-	s.mux.HandleFunc(routes.PathOSCUBhfCustomer, s.requireAuth(s.handleOSCUBhfCustomer))
-	s.mux.HandleFunc(routes.PathOSCUBhfUser, s.requireAuth(s.handleOSCUBhfUser))
-	s.mux.HandleFunc(routes.PathOSCUBhfInsurance, s.requireAuth(s.handleOSCUBhfInsurance))
-	s.mux.HandleFunc(routes.PathOSCUItems, s.handleOSCUItems)
-	s.mux.HandleFunc(routes.PathOSCUComposition, s.requireAuth(s.handleOSCUComposition))
-	s.mux.HandleFunc(routes.PathOSCUImports, s.handleOSCUImports)
-	s.mux.HandleFunc(routes.PathOSCUPurchases, s.handleOSCUPurchases)
-	s.mux.HandleFunc(routes.PathOSCUStockIO, s.handleOSCUStockIO)
-	s.mux.HandleFunc(routes.PathOSCUStockMaster, s.requireAuth(s.handleOSCUStockMaster))
+	private(routes.PathOSCUCodeList, s.handleOSCUCodeList, http.MethodGet)
+	private(routes.PathOSCUItemClasses, s.handleOSCUItemClasses, http.MethodGet)
+	private(routes.PathOSCUBranches, s.handleOSCUBranches, http.MethodGet)
+	private(routes.PathOSCUNotices, s.handleOSCUNotices, http.MethodGet)
+	private(routes.PathOSCUCustomer, s.handleOSCUCustomer, http.MethodGet)
+	private(routes.PathOSCUBhfCustomer, s.handleOSCUBhfCustomer, http.MethodPost)
+	private(routes.PathOSCUBhfUser, s.handleOSCUBhfUser, http.MethodPost)
+	private(routes.PathOSCUBhfInsurance, s.handleOSCUBhfInsurance, http.MethodPost)
+	private(routes.PathOSCUItems, s.handleOSCUItems, http.MethodGet, http.MethodPost)
+	private(routes.PathOSCUComposition, s.handleOSCUComposition, http.MethodPost)
+	private(routes.PathOSCUImports, s.handleOSCUImports, http.MethodGet, http.MethodPost)
+	private(routes.PathOSCUPurchases, s.handleOSCUPurchases, http.MethodGet, http.MethodPost)
+	private(routes.PathOSCUStockIO, s.handleOSCUStockIO, http.MethodGet, http.MethodPost)
+	private(routes.PathOSCUStockMaster, s.handleOSCUStockMaster, http.MethodPost)
 
-	s.mux.HandleFunc(routes.PathWebhookKRAOSCU, s.handleWebhook)
-	s.mux.HandleFunc(routes.PathAudit, s.handleAuditList)
-	s.mux.HandleFunc(routes.PathAuditVerify, s.handleAuditVerify)
+	public(routes.PathWebhookKRAOSCU, s.handleWebhook, http.MethodPost)
+	private(routes.PathAudit, s.handleAuditList, http.MethodGet)
+	private(routes.PathAuditVerify, s.handleAuditVerify, http.MethodGet)
 
 	uiFS := http.FileServer(http.FS(ui.Files))
 	s.mux.Handle(routes.PathUI, http.StripPrefix(routes.PathUI, uiFS))
 	s.mux.HandleFunc("/", s.handleNotFound)
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+func allowMethods(h http.HandlerFunc, methods ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.authorizeMutation(w, r) {
-			next(w, r)
+		if requireMethod(w, r, methods...) {
+			h(w, r)
 		}
 	}
 }
 
-func (s *Server) authorizeMutation(w http.ResponseWriter, r *http.Request) bool {
-	if s.opts.Middleware != nil {
-		return true
+func requireMethod(w http.ResponseWriter, r *http.Request, methods ...string) bool {
+	for _, method := range methods {
+		if r.Method == method {
+			return true
+		}
 	}
-	if s.Hub.Config.AllowUnauthenticatedMutations {
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	return false
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorize(w, r) {
+			return
+		}
+		requested := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+		scope := tenantScope{id: requested, bound: requested != ""}
+		if s.opts.ResolveTenant != nil {
+			tenant, err := s.opts.ResolveTenant(r)
+			if err != nil || tenant == "" || (requested != "" && tenant != requested) {
+				writeJSONError(w, http.StatusForbidden, "tenant access denied")
+				return
+			}
+			scope = tenantScope{id: tenant, bound: true}
+		}
+		if scope.id == "" {
+			scope.id = s.Hub.Config.DefaultTenant
+		}
+		if err := store.ValidateTenantID(scope.id); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), tenantScopeKey{}, scope)))
+	}
+}
+
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request) bool {
+	if s.opts.TrustHostAuthorization && s.opts.Middleware != nil {
 		return true
 	}
 	tok := strings.TrimSpace(s.Hub.Config.APIAuthToken)
 	if tok == "" {
-		writeJSONError(w, http.StatusServiceUnavailable, "mutating endpoints require Config.APIAuthToken or host middleware")
+		if s.Hub.Config.AllowUnauthenticatedMutations && s.Hub.OSCU.Environment() == oscu.EnvLocal {
+			if !sameOriginRequest(r) {
+				writeJSONError(w, http.StatusForbidden, "cross-origin requests require authorization")
+				return false
+			}
+			return true
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "fiscal endpoints require configured authorization")
 		return false
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(authz, "Bearer ") {
+		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSONError(w, http.StatusUnauthorized, "missing Bearer authorization token")
 		return false
 	}
 	supplied := strings.TrimPrefix(authz, "Bearer ")
-	if subtle.ConstantTimeCompare([]byte(supplied), []byte(tok)) != 1 {
+	got, want := sha256.Sum256([]byte(supplied)), sha256.Sum256([]byte(tok))
+	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 		writeJSONError(w, http.StatusForbidden, "invalid authorization token")
 		return false
 	}
 	return true
 }
 
-func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	defer r.Body.Close()
-	lim := io.LimitReader(r.Body, s.opts.MaxRequestBodyBytes+1)
-	raw, err := io.ReadAll(lim)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+func sameOriginRequest(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-site", "cross-site":
 		return false
 	}
-	if int64(len(raw)) > s.opts.MaxRequestBodyBytes {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && strings.EqualFold(u.Host, r.Host)
+}
+
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if value := r.Header.Get("Content-Type"); value != "" {
+		mediaType, _, err := mime.ParseMediaType(value)
+		if err != nil || mediaType != "application/json" {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "expected application/json")
+			return false
+		}
+	}
+	body := http.MaxBytesReader(w, r.Body, s.opts.MaxRequestBodyBytes)
+	defer body.Close()
+	raw, err := io.ReadAll(body)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return false
 	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "expected a single JSON object")
+		return false
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		writeJSONError(w, http.StatusBadRequest, "expected a JSON object")
+		return false
+	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request")
 		return false
 	}
 	return true
 }
 
+type tenantScopeKey struct{}
+
+type tenantScope struct {
+	id    string
+	bound bool
+}
+
 func (s *Server) tenant(r *http.Request) string {
-	if t := strings.TrimSpace(r.URL.Query().Get("tenant_id")); t != "" {
-		return t
+	return r.Context().Value(tenantScopeKey{}).(tenantScope).id
+}
+
+func bindTenant(w http.ResponseWriter, r *http.Request, tenant *string) bool {
+	scope := r.Context().Value(tenantScopeKey{}).(tenantScope)
+	*tenant = strings.TrimSpace(*tenant)
+	if *tenant == "" {
+		*tenant = scope.id
+	} else if scope.bound && *tenant != scope.id {
+		writeJSONError(w, http.StatusForbidden, "tenant access denied")
+		return false
 	}
-	return s.Hub.Config.DefaultTenant
+	if err := store.ValidateTenantID(*tenant); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -240,40 +349,20 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.Hub.Engine.Readiness(r.Context(), s.tenant(r))
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, rep)
+	writeFiscalResult(w, rep, err)
 }
 
 func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	if s.opts.VerifyFunc == nil {
 		rep, err := s.Hub.Audit.VerifyChain(r.Context(), s.tenant(r))
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, rep)
+		writeFiscalResult(w, rep, err)
 		return
 	}
 	res, err := s.opts.VerifyFunc(r.Context())
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleTaxCalculate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	var in tax.PriceInput
 	if !s.decodeJSON(w, r, &in) {
 		return
@@ -287,10 +376,6 @@ func (s *Server) handleTaxCalculate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaxInvoiceCalc(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	var in tax.InvoiceInput
 	if !s.decodeJSON(w, r, &in) {
 		return
@@ -340,20 +425,16 @@ func (s *Server) handleTaxSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	var req struct {
-		Kind            string          `json:"kind"` // wht, whvat, tot, mri, excise, tourism, sept, paye, import, cit, cgt
-		AmountCents     int64           `json:"amount_cents"`
-		WHTCategory     tax.WHTCategory `json:"wht_category"`
-		Resident        bool            `json:"resident"`
-		Excise          tax.ExciseInput `json:"excise"`
-		IncludeVAT      bool            `json:"include_vat"`
-		PriceMode       tax.PriceMode   `json:"price_mode"`
-		PAYE            tax.PAYEInput   `json:"paye"`
-		Import          tax.ImportDutyInput `json:"import"`
+		Kind        string              `json:"kind"` // wht, whvat, tot, mri, excise, tourism, sept, paye, import, cit, cgt
+		AmountCents int64               `json:"amount_cents"`
+		WHTCategory tax.WHTCategory     `json:"wht_category"`
+		Resident    bool                `json:"resident"`
+		Excise      tax.ExciseInput     `json:"excise"`
+		IncludeVAT  bool                `json:"include_vat"`
+		PriceMode   tax.PriceMode       `json:"price_mode"`
+		PAYE        tax.PAYEInput       `json:"paye"`
+		Import      tax.ImportDutyInput `json:"import"`
 	}
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -396,26 +477,18 @@ func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSellers(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	var sc store.SellerConfig
-	if !s.decodeJSON(w, r, &sc) {
+	if !s.decodeJSON(w, r, &sc) || !bindTenant(w, r, &sc.TenantID) {
 		return
 	}
 	res, err := s.Hub.Engine.ConfigureSeller(r.Context(), sc)
-	writeResult(w, res, err)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleDeviceInit(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	res, err := s.Hub.Engine.InitializeDevice(r.Context(), s.tenant(r))
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		writeFiscalResult(w, nil, err)
 		return
 	}
 	// Never return cmcKey over the public HTTP API
@@ -431,29 +504,51 @@ func (s *Server) handleDeviceInit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		docs, err := s.Hub.Store.ListDocuments(r.Context(), store.Filter{TenantID: s.tenant(r)})
-		writeResult(w, map[string]any{"documents": docs}, err)
-	case http.MethodPost:
-		if !s.authorizeMutation(w, r) {
+		limit, err := intQuery(r, "limit", 100, 1, 500)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		offset, err := intQuery(r, "offset", 0, 0, 1_000_000)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		docs, err := s.Hub.Store.ListDocuments(r.Context(), store.Filter{TenantID: s.tenant(r), Limit: limit + 1, Offset: offset})
+		out := make(map[string]any, 2)
+		if len(docs) > limit {
+			docs = docs[:limit]
+			out["next_offset"] = offset + limit
+		}
+		summaries := make([]store.FiscalDocument, 0, len(docs))
+		for _, doc := range docs {
+			summary := *doc
+			summary.CanonicalSnapshot, summary.RequestSnapshot = nil, nil
+			summary.ResponseSnapshot, summary.ReceiptSnapshot = nil, nil
+			summaries = append(summaries, summary)
+		}
+		out["documents"] = summaries
+		writeFiscalResult(w, out, err)
+	case http.MethodPost:
 		var req engine.InvoiceRequest
-		if !s.decodeJSON(w, r, &req) {
+		if !s.decodeJSON(w, r, &req) || !bindTenant(w, r, &req.TenantID) {
 			return
 		}
 		res, err := s.Hub.Engine.CreateInvoice(r.Context(), req)
-		if err != nil {
-			status := http.StatusBadRequest
-			if res != nil {
-				status = http.StatusUnprocessableEntity
-			}
-			writeJSON(w, status, map[string]any{"error": err.Error(), "result": res})
-			return
-		}
-		writeJSON(w, http.StatusCreated, res)
-	default:
-		writeJSONError(w, http.StatusMethodNotAllowed, "use GET or POST")
+		writeSubmission(w, http.StatusCreated, res, err)
 	}
+}
+
+func intQuery(r *http.Request, key string, fallback, lower, upper int) (int, error) {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lower || n > upper {
+		return 0, fmt.Errorf("%s must be between %d and %d", key, lower, upper)
+	}
+	return n, nil
 }
 
 func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
@@ -466,36 +561,44 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 	docID := parts[0]
 	tid := s.tenant(r)
 
-	if len(parts) == 1 && r.Method == http.MethodGet {
-		doc, err := s.Hub.Store.GetDocument(r.Context(), tid, docID)
-		if errors.Is(err, store.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "invoice not found")
+	if len(parts) == 1 {
+		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
-		writeResult(w, doc, err)
+		doc, err := s.Hub.Store.GetDocument(r.Context(), tid, docID)
+		writeFiscalResult(w, doc, err)
 		return
 	}
 
 	if len(parts) == 2 {
 		switch parts[1] {
 		case "receipt":
+			if !requireMethod(w, r, http.MethodGet) {
+				return
+			}
 			fmtStr := r.URL.Query().Get("format")
 			data, ct, err := s.Hub.Engine.RenderReceipt(r.Context(), tid, docID, fmtStr)
 			if err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
+				writeFiscalResult(w, nil, err)
 				return
 			}
 			w.Header().Set("Content-Type", ct)
+			if strings.HasPrefix(ct, "text/html") {
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox")
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
 			return
 		case "qr":
-			doc, err := s.Hub.Store.GetDocument(r.Context(), tid, docID)
-			if err != nil {
-				writeJSONError(w, http.StatusNotFound, "invoice not found")
+			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
-			if doc.Evidence.VerificationURL == "" {
+			doc, err := s.Hub.Store.GetDocument(r.Context(), tid, docID)
+			if err != nil {
+				writeFiscalResult(w, nil, err)
+				return
+			}
+			if doc.Status != store.StatusAccepted || !doc.EvidenceComplete || doc.Evidence.VerificationURL == "" {
 				writeJSONError(w, http.StatusConflict, "invoice has no KRA verification QR URL yet")
 				return
 			}
@@ -518,23 +621,27 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(png)
 			return
 		case "retry":
-			if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.Hub.Engine.RetryDocument(r.Context(), tid, docID)
-			writeResult(w, res, err)
+			writeSubmission(w, http.StatusOK, res, err)
 			return
 		case "reconcile":
-			if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			var dec engine.ReconcileDecision
-			if !s.decodeJSON(w, r, &dec) {
+			if !s.decodeJSON(w, r, &dec) || !bindTenant(w, r, &dec.TenantID) {
+				return
+			}
+			if dec.TenantID != tid {
+				writeJSONError(w, http.StatusForbidden, "tenant access denied")
 				return
 			}
 			dec.DocumentID = docID
 			res, err := s.Hub.Engine.ReconcileDocument(r.Context(), dec)
-			writeResult(w, res, err)
+			writeFiscalResult(w, res, err)
 			return
 		}
 	}
@@ -542,60 +649,46 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreditNotes(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
-		return
-	}
 	var req engine.CreditNoteRequest
-	if !s.decodeJSON(w, r, &req) {
+	if !s.decodeJSON(w, r, &req) || !bindTenant(w, r, &req.TenantID) {
 		return
 	}
 	res, err := s.Hub.Engine.IssueCreditNote(r.Context(), req)
-	writeResult(w, res, err)
+	writeSubmission(w, http.StatusOK, res, err)
 }
 
 func (s *Server) handleVATReturn(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.Hub.Engine.VATReturnSummary(r.Context(), s.tenant(r), nil, nil)
-	writeResult(w, rep, err)
+	writeFiscalResult(w, rep, err)
 }
 
-func (s *Server) sellerReq(r *http.Request) (string, string, string) {
-	tid := s.tenant(r)
-	if sel, err := s.Hub.Store.GetSeller(r.Context(), tid); err == nil {
-		return sel.TIN, sel.BranchID, "20260101000000"
-	}
-	return s.Hub.Config.TIN, s.Hub.Config.BranchID, "20260101000000"
+func since(r *http.Request) string {
+	return r.URL.Query().Get("last_req_dt")
 }
 
 func (s *Server) handleOSCUCodeList(w http.ResponseWriter, r *http.Request) {
-	tin, bhf, dt := s.sellerReq(r)
-	res, err := s.Hub.OSCU.SelectCodeList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SyncCodes(r.Context(), s.tenant(r), since(r))
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUItemClasses(w http.ResponseWriter, r *http.Request) {
-	tin, bhf, dt := s.sellerReq(r)
-	res, err := s.Hub.OSCU.SelectItemClsList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SyncItemClasses(r.Context(), s.tenant(r), since(r))
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUBranches(w http.ResponseWriter, r *http.Request) {
-	tin, bhf, dt := s.sellerReq(r)
-	res, err := s.Hub.OSCU.SelectBhfList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.ListBranches(r.Context(), s.tenant(r), since(r))
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUNotices(w http.ResponseWriter, r *http.Request) {
-	tin, bhf, dt := s.sellerReq(r)
-	res, err := s.Hub.OSCU.SelectNoticeList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.ListNotices(r.Context(), s.tenant(r), since(r))
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUCustomer(w http.ResponseWriter, r *http.Request) {
-	tin, bhf, _ := s.sellerReq(r)
-	custPIN := r.URL.Query().Get("pin")
-	res, err := s.Hub.OSCU.SelectCustomer(r.Context(), &oscu.CustomerLookupRequest{TIN: tin, BranchID: bhf, CustomerPIN: custPIN})
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.VerifyCustomerPIN(r.Context(), s.tenant(r), r.URL.Query().Get("pin"))
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUBhfCustomer(w http.ResponseWriter, r *http.Request) {
@@ -603,8 +696,8 @@ func (s *Server) handleOSCUBhfCustomer(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.SaveBhfCustomer(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SaveBranchCustomer(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUBhfUser(w http.ResponseWriter, r *http.Request) {
@@ -612,8 +705,8 @@ func (s *Server) handleOSCUBhfUser(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.SaveBhfUser(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SaveBranchUser(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUBhfInsurance(w http.ResponseWriter, r *http.Request) {
@@ -621,18 +714,14 @@ func (s *Server) handleOSCUBhfInsurance(w http.ResponseWriter, r *http.Request) 
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.SaveBhfInsurance(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SaveBranchInsurance(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUItems(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		tin, bhf, dt := s.sellerReq(r)
-		res, err := s.Hub.OSCU.SelectItemList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-		writeResult(w, res, err)
-		return
-	}
-	if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+		res, err := s.Hub.Engine.ListItems(r.Context(), s.tenant(r), since(r))
+		writeFiscalResult(w, res, err)
 		return
 	}
 	var req oscu.SaveItemRequest
@@ -640,7 +729,7 @@ func (s *Server) handleOSCUItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.Hub.Engine.RegisterItem(r.Context(), s.tenant(r), req)
-	writeResult(w, res, err)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUComposition(w http.ResponseWriter, r *http.Request) {
@@ -648,36 +737,28 @@ func (s *Server) handleOSCUComposition(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.SaveItemComposition(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SaveItemComposition(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUImports(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		tin, bhf, dt := s.sellerReq(r)
-		res, err := s.Hub.OSCU.SelectImportItemList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-		writeResult(w, res, err)
-		return
-	}
-	if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+		res, err := s.Hub.Engine.ListImportItems(r.Context(), s.tenant(r), since(r))
+		writeFiscalResult(w, res, err)
 		return
 	}
 	var req oscu.UpdateImportItemRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.UpdateImportItem(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.UpdateImportItem(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUPurchases(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		tin, bhf, dt := s.sellerReq(r)
-		res, err := s.Hub.OSCU.SelectTrnsPurchaseSalesList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-		writeResult(w, res, err)
-		return
-	}
-	if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+		res, err := s.Hub.Engine.FetchSupplierPurchases(r.Context(), s.tenant(r), since(r))
+		writeFiscalResult(w, res, err)
 		return
 	}
 	var req oscu.InsertPurchaseRequest
@@ -685,17 +766,13 @@ func (s *Server) handleOSCUPurchases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.Hub.Engine.RecordPurchase(r.Context(), s.tenant(r), req)
-	writeResult(w, res, err)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUStockIO(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		tin, bhf, dt := s.sellerReq(r)
-		res, err := s.Hub.OSCU.SelectStockMoveList(r.Context(), &oscu.LastReqRequest{TIN: tin, BranchID: bhf, LastReqDt: dt})
-		writeResult(w, res, err)
-		return
-	}
-	if r.Method != http.MethodPost || !s.authorizeMutation(w, r) {
+		res, err := s.Hub.Engine.ListStockMovements(r.Context(), s.tenant(r), since(r))
+		writeFiscalResult(w, res, err)
 		return
 	}
 	var req oscu.InsertStockIORequest
@@ -703,7 +780,7 @@ func (s *Server) handleOSCUStockIO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.Hub.Engine.RecordStockIO(r.Context(), s.tenant(r), req)
-	writeResult(w, res, err)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleOSCUStockMaster(w http.ResponseWriter, r *http.Request) {
@@ -711,18 +788,29 @@ func (s *Server) handleOSCUStockMaster(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	res, err := s.Hub.OSCU.SaveStockMaster(r.Context(), &req)
-	writeResult(w, res, err)
+	res, err := s.Hub.Engine.SyncStockMaster(r.Context(), s.tenant(r), req)
+	writeFiscalResult(w, res, err)
 }
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
+	if !sameOriginRequest(r) {
+		writeJSONError(w, http.StatusForbidden, "cross-origin webhook request")
 		return
 	}
-	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, s.opts.MaxRequestBodyBytes+1))
-	if err != nil || int64(len(body)) > s.opts.MaxRequestBodyBytes {
+	tenant := s.Hub.Config.DefaultTenant
+	if requested := r.URL.Query().Get("tenant_id"); requested != "" && requested != tenant {
+		writeJSONError(w, http.StatusForbidden, "webhook tenant access denied")
+		return
+	}
+	reader := http.MaxBytesReader(w, r.Body, s.opts.MaxRequestBodyBytes)
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "webhook body too large")
+		return
+	}
+	if err != nil || len(body) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "invalid webhook body")
 		return
 	}
@@ -730,30 +818,18 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if sig == "" {
 		sig = r.Header.Get("X-KRA-Signature")
 	}
-	err = s.Hub.Engine.ProcessInboundCallback(r.Context(), s.tenant(r), body, sig)
-	if errors.Is(err, engine.ErrWebhookNotConfigured) {
-		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	if errors.Is(err, engine.ErrInvalidWebhookSig) {
-		writeJSONError(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "accepted"})
+	err = s.Hub.Engine.ProcessInboundCallback(r.Context(), tenant, body, sig)
+	writeFiscalResult(w, map[string]string{"status": "accepted"}, err)
 }
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 	list, err := s.Hub.Audit.List(r.Context(), store.Filter{TenantID: s.tenant(r), Limit: 200})
-	writeResult(w, map[string]any{"entries": list}, err)
+	writeFiscalResult(w, map[string]any{"entries": list}, err)
 }
 
 func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	ver, err := s.Hub.Audit.VerifyChain(r.Context(), s.tenant(r))
-	writeResult(w, ver, err)
+	writeFiscalResult(w, ver, err)
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
@@ -770,6 +846,55 @@ func writeResult(w http.ResponseWriter, res any, err error) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func fiscalError(err error) (int, string) {
+	var rejection *oscu.RejectionError
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return http.StatusNotFound, "record not found"
+	case errors.Is(err, engine.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid fiscal request"
+	case errors.Is(err, engine.ErrSellerNotConfigured), errors.Is(err, engine.ErrDeviceNotInitialized):
+		return http.StatusConflict, "seller or device setup is incomplete"
+	case errors.Is(err, engine.ErrIdempotencyConflict), errors.Is(err, engine.ErrDuplicateInvoice):
+		return http.StatusConflict, "fiscal request conflicts with an existing document"
+	case errors.Is(err, engine.ErrBlindRetry), errors.Is(err, engine.ErrNotRetryable), errors.Is(err, engine.ErrNotReconcilable):
+		return http.StatusConflict, "document state does not permit this operation"
+	case errors.Is(err, engine.ErrSubmissionPending):
+		return http.StatusConflict, "fiscal submission requires confirmation"
+	case errors.Is(err, engine.ErrDisabled), errors.Is(err, engine.ErrWebhookNotConfigured),
+		errors.Is(err, oscu.ErrTransportInactive), errors.Is(err, oscu.ErrMissingCmcKey):
+		return http.StatusServiceUnavailable, "fiscal service is unavailable"
+	case errors.Is(err, oscu.ErrProvider):
+		return http.StatusBadGateway, "OSCU provider request failed"
+	case errors.Is(err, engine.ErrInvalidWebhookSig):
+		return http.StatusUnauthorized, "invalid webhook signature"
+	case errors.Is(err, engine.ErrCreditExceedsBalance), errors.Is(err, engine.ErrOriginalNotAccepted):
+		return http.StatusUnprocessableEntity, "credit note exceeds available balance or its original invoice is unavailable"
+	case errors.Is(err, engine.ErrSubmissionRejected), errors.As(err, &rejection):
+		return http.StatusUnprocessableEntity, "OSCU rejected the request"
+	default:
+		return http.StatusInternalServerError, "fiscal operation failed"
+	}
+}
+
+func writeFiscalResult(w http.ResponseWriter, res any, err error) {
+	if err != nil {
+		status, msg := fiscalError(err)
+		writeJSONError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func writeSubmission(w http.ResponseWriter, successStatus int, res *engine.InvoiceResult, err error) {
+	if err != nil {
+		status, msg := fiscalError(err)
+		writeJSON(w, status, map[string]any{"error": msg, "result": res})
+		return
+	}
+	writeJSON(w, successStatus, res)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

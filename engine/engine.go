@@ -10,16 +10,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/audit"
+	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
 	"github.com/kenya-tax-compliance/kenya-tax-compliance/receipt"
@@ -36,6 +38,7 @@ var (
 	ErrCreditExceedsBalance = errors.New("credit note amount exceeds remaining uncredited balance")
 	ErrInvalidWebhookSig    = errors.New("invalid KRA webhook HMAC signature")
 	ErrWebhookNotConfigured = errors.New("webhook secret is not configured")
+	ErrDeviceNotInitialized = errors.New("initialize the seller's OSCU device before submitting fiscal documents")
 )
 
 // Hooks allows host applications to receive synchronous/in-process callbacks
@@ -49,23 +52,23 @@ type Hooks struct {
 
 // WebhookConfig configures outbound signed callbacks and inbound webhook verification.
 type WebhookConfig struct {
-	OutboundURL                string
-	OutboundSecret             string
-	OutboundTimeout            time.Duration
-	InboundSecret              string
+	OutboundURL                 string
+	OutboundSecret              string
+	OutboundTimeout             time.Duration
+	InboundSecret               string
 	AllowUnauthenticatedInbound bool
 }
 
 // Config configures the fiscal Engine.
 type Config struct {
-	Store       store.Store
-	Audit       *audit.Logger
-	OSCU        oscu.Transport
-	Policy      *tax.Policy
-	Hooks       Hooks
-	Webhooks    WebhookConfig
+	Store         store.Store
+	Audit         *audit.Logger
+	OSCU          oscu.Transport
+	Policy        *tax.Policy
+	Hooks         Hooks
+	Webhooks      WebhookConfig
 	DefaultTenant string
-	Now         func() time.Time
+	Now           func() time.Time
 }
 
 // Engine is the core fiscal orchestrator.
@@ -79,6 +82,7 @@ type Engine struct {
 	httpClient    *http.Client
 	defaultTenant string
 	now           func() time.Time
+	fiscalMu      sync.Mutex
 }
 
 // New creates an Engine.
@@ -98,21 +102,27 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	cfg.DefaultTenant = strings.TrimSpace(cfg.DefaultTenant)
 	if cfg.DefaultTenant == "" {
 		cfg.DefaultTenant = "default"
+	}
+	if err := store.ValidateTenantID(cfg.DefaultTenant); err != nil {
+		return nil, err
+	}
+	cfg.Webhooks.OutboundURL = strings.TrimSpace(cfg.Webhooks.OutboundURL)
+	if cfg.Webhooks.OutboundURL != "" {
+		if strings.TrimSpace(cfg.Webhooks.OutboundSecret) == "" {
+			return nil, errors.New("outbound webhook URL requires a signing secret")
+		}
+		u, err := httpguard.Endpoint(cfg.Webhooks.OutboundURL, cfg.OSCU.Environment() == oscu.EnvLocal)
+		if err != nil {
+			return nil, fmt.Errorf("invalid outbound webhook URL: %w", err)
+		}
+		cfg.Webhooks.OutboundURL = u.String()
 	}
 	timeout := cfg.Webhooks.OutboundTimeout
 	if timeout <= 0 || timeout > 30*time.Second {
 		timeout = 5 * time.Second
-	}
-	rt := http.DefaultTransport.(*http.Transport).Clone()
-	rt.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	hc := &http.Client{
-		Timeout:   timeout,
-		Transport: rt,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("webhook redirects are not permitted")
-		},
 	}
 	return &Engine{
 		store:         cfg.Store,
@@ -121,7 +131,7 @@ func New(cfg Config) (*Engine, error) {
 		policy:        cfg.Policy,
 		hooks:         cfg.Hooks,
 		webhooks:      cfg.Webhooks,
-		httpClient:    hc,
+		httpClient:    httpguard.Client(timeout, nil),
 		defaultTenant: cfg.DefaultTenant,
 		now:           cfg.Now,
 	}, nil
@@ -140,53 +150,82 @@ func (e *Engine) tenantOrDefault(t string) string {
 	return strings.TrimSpace(t)
 }
 
+func (e *Engine) getSeller(ctx context.Context, tid string) (*store.SellerConfig, error) {
+	seller, err := e.store.GetSeller(ctx, tid)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, ErrSellerNotConfigured
+	}
+	return seller, err
+}
+
 // ConfigureSeller saves or updates a tenant's KRA taxpayer, branch, and device configuration.
 func (e *Engine) ConfigureSeller(ctx context.Context, s store.SellerConfig) (*store.SellerConfig, error) {
 	s.TenantID = e.tenantOrDefault(s.TenantID)
+	if err := store.ValidateTenantID(s.TenantID); err != nil {
+		return nil, invalidRequest(err)
+	}
 	pin, err := money.NormalizeKRAPIN(s.TIN)
 	if err != nil {
-		return nil, err
+		return nil, invalidRequest(err)
 	}
 	s.TIN = pin
-	if strings.TrimSpace(s.BranchID) == "" {
+	s.BranchID = strings.TrimSpace(s.BranchID)
+	if s.BranchID == "" {
 		s.BranchID = "00"
 	}
-	if strings.TrimSpace(s.DeviceSerial) == "" {
-		return nil, errors.New("device_serial is required")
+	s.DeviceSerial = strings.TrimSpace(s.DeviceSerial)
+	if s.DeviceSerial == "" {
+		return nil, invalidRequest(errors.New("device_serial is required"))
+	}
+	if len(s.BranchID) > 16 || len(s.DeviceSerial) > 96 ||
+		strings.ContainsAny(s.BranchID+s.DeviceSerial, "|\x00\r\n") {
+		return nil, invalidRequest(errors.New("invalid OSCU branch or device serial"))
 	}
 	if strings.TrimSpace(s.LegalName) == "" {
 		s.LegalName = s.TradingName
 	}
 	if strings.TrimSpace(s.LegalName) == "" {
-		return nil, errors.New("legal_name is required")
+		return nil, invalidRequest(errors.New("legal_name is required"))
 	}
 	if strings.TrimSpace(s.Country) == "" {
 		s.Country = "Kenya"
+	}
+	s.Initialized = false
+	s.SDCID, s.MRCNo, s.DeviceID = "", "", ""
+	s.LastSaleInvcNo, s.LastSaleRcptNo, s.LastPchsInvcNo = 0, 0, 0
+	previous, err := e.store.GetSeller(ctx, s.TenantID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if previous != nil && s.TIN == previous.TIN && s.BranchID == previous.BranchID && s.DeviceSerial == previous.DeviceSerial {
+		s.Initialized = previous.Initialized
+		s.SDCID, s.MRCNo, s.DeviceID = previous.SDCID, previous.MRCNo, previous.DeviceID
+		s.LastSaleInvcNo, s.LastSaleRcptNo, s.LastPchsInvcNo = previous.LastSaleInvcNo, previous.LastSaleRcptNo, previous.LastPchsInvcNo
 	}
 	s.UpdatedAt = e.now().UTC()
 	if err := e.store.SaveSeller(ctx, &s); err != nil {
 		return nil, err
 	}
-	_, _ = e.audit.Record(ctx, audit.Event{
+	_, err = e.audit.Record(ctx, audit.Event{
 		TenantID: s.TenantID, ActorID: "system", Action: "seller.configure",
-		ResourceType: "seller", ResourceID: s.TIN,
-		Details: map[string]any{"tin": s.TIN, "branch_id": s.BranchID, "device_serial": s.DeviceSerial},
+		ResourceType: "seller", ResourceID: s.TenantID,
+		Details: map[string]any{"branch_id": s.BranchID, "device_serial": s.DeviceSerial},
 	})
-	return &s, nil
+	return &s, err
 }
 
 // ReadinessReport summarizes fiscal configuration and document counts for a tenant.
 type ReadinessReport struct {
-	TenantID               string           `json:"tenant_id"`
-	Environment            oscu.Environment `json:"environment"`
+	TenantID               string              `json:"tenant_id"`
+	Environment            oscu.Environment    `json:"environment"`
 	EvidenceSource         oscu.EvidenceSource `json:"evidence_source"`
-	TransportAvailable     bool             `json:"transport_available"`
-	SellerConfigured       bool             `json:"seller_configured"`
-	DeviceInitialized      bool             `json:"device_initialized"`
+	TransportAvailable     bool                `json:"transport_available"`
+	SellerConfigured       bool                `json:"seller_configured"`
+	DeviceInitialized      bool                `json:"device_initialized"`
 	Seller                 *store.SellerConfig `json:"seller,omitempty"`
-	AcceptedCount          int              `json:"accepted_count"`
-	RejectedCount          int              `json:"rejected_count"`
-	ReconciliationRequired int              `json:"reconciliation_required"`
+	AcceptedCount          int                 `json:"accepted_count"`
+	RejectedCount          int                 `json:"rejected_count"`
+	ReconciliationRequired int                 `json:"reconciliation_required"`
 }
 
 // Readiness returns current operational readiness for tenantID.
@@ -202,6 +241,8 @@ func (e *Engine) Readiness(ctx context.Context, tenantID string) (*ReadinessRepo
 		rep.SellerConfigured = true
 		rep.DeviceInitialized = s.Initialized
 		rep.Seller = s
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
 	}
 	docs, err := e.store.ListDocuments(ctx, store.Filter{TenantID: tid})
 	if err != nil {
@@ -215,6 +256,10 @@ func (e *Engine) Readiness(ctx context.Context, tenantID string) (*ReadinessRepo
 			rep.RejectedCount++
 		case store.StatusReconciliationRequired, store.StatusManualReview:
 			rep.ReconciliationRequired++
+		case store.StatusPrepared, store.StatusSubmitting:
+			if e.now().Sub(d.UpdatedAt) >= staleSubmissionAge {
+				rep.ReconciliationRequired++
+			}
 		}
 	}
 	return rep, nil
@@ -224,9 +269,9 @@ func (e *Engine) Readiness(ctx context.Context, tenantID string) (*ReadinessRepo
 // without ever persisting cmcKey.
 func (e *Engine) InitializeDevice(ctx context.Context, tenantID string) (*oscu.InitOsdcResponse, error) {
 	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
 	resp, err := e.oscu.SelectInitOsdcInfo(ctx, &oscu.InitOsdcRequest{
 		TIN:          seller.TIN,
@@ -236,6 +281,13 @@ func (e *Engine) InitializeDevice(ctx context.Context, tenantID string) (*oscu.I
 	if err != nil {
 		return nil, err
 	}
+	if resp == nil || resp.ResultCode != oscu.ResultSuccess || strings.TrimSpace(resp.Data.Info.SDCID) == "" {
+		return nil, errors.New("OSCU device initialization returned incomplete evidence")
+	}
+	if (resp.Data.Info.TIN != "" && strings.TrimSpace(resp.Data.Info.TIN) != seller.TIN) ||
+		(resp.Data.Info.BranchID != "" && strings.TrimSpace(resp.Data.Info.BranchID) != seller.BranchID) {
+		return nil, errors.New("OSCU device initialization returned a different taxpayer or branch")
+	}
 	seller.Initialized = true
 	seller.SDCID = resp.Data.Info.SDCID
 	seller.MRCNo = resp.Data.Info.MRCNo
@@ -243,21 +295,20 @@ func (e *Engine) InitializeDevice(ctx context.Context, tenantID string) (*oscu.I
 	if resp.Data.Info.BranchName != "" {
 		seller.BranchName = resp.Data.Info.BranchName
 	}
-	seller.LastSaleInvcNo = resp.Data.Info.LastSaleInvcNo
+	seller.LastSaleInvcNo = max(seller.LastSaleInvcNo, resp.Data.Info.LastInvcNo, resp.Data.Info.LastSaleInvcNo)
 	seller.LastSaleRcptNo = resp.Data.Info.LastSaleRcptNo
 	seller.LastPchsInvcNo = resp.Data.Info.LastPchsInvcNo
 	seller.UpdatedAt = e.now().UTC()
 	if err := e.store.SaveSeller(ctx, seller); err != nil {
 		return nil, err
 	}
-	_, _ = e.audit.Record(ctx, audit.Event{
+	_, err = e.audit.Record(ctx, audit.Event{
 		TenantID: tid, ActorID: "system", Action: "device.initialize",
 		ResourceType: "device", ResourceID: seller.DeviceSerial,
 		Details: map[string]any{"sdc_id": seller.SDCID, "mrc_no": seller.MRCNo},
 	})
-	return resp, nil
+	return resp, err
 }
-
 
 // InvoiceRequest is the developer-friendly request to calculate, submit to KRA OSCU,
 // and generate a print-ready Tax Invoice / Receipt.
@@ -287,32 +338,38 @@ type InvoiceResult struct {
 // submits to KRA OSCU /saveTrnsSalesOsdc, validates SCU evidence, and returns the print-ready receipt.
 func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*InvoiceResult, error) {
 	tid := e.tenantOrDefault(req.TenantID)
-	if req.IdempotencyKey != "" {
-		if existing, err := e.store.GetDocumentByIdempotencyKey(ctx, tid, req.IdempotencyKey); err == nil {
-			var rec receipt.ReceiptData
-			if len(existing.ReceiptSnapshot) > 0 {
-				_ = json.Unmarshal(existing.ReceiptSnapshot, &rec)
-			}
-			return &InvoiceResult{Document: existing, Receipt: &rec}, nil
+	req.TenantID = tid
+	if err := validateInvoiceIdentifiers(tid, req.IdempotencyKey, req.TraderInvoiceNo); err != nil {
+		return nil, invalidRequest(err)
+	}
+	fingerprint := ""
+	if len(req.Lines) > 0 {
+		var err error
+		fingerprint, err = fiscalFingerprint(req.IdempotencyKey, req)
+		if err != nil {
+			return nil, err
 		}
 	}
-
-	seller, err := e.store.GetSeller(ctx, tid)
+	existing, err := findReplay(ctx, e.store, tid, req.IdempotencyKey, fingerprint, store.DocSale)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
-	if !e.oscu.Available() {
-		return nil, ErrDisabled
+	if existing != nil {
+		return replayResult(existing)
+	}
+	seller, err := e.sellerForSubmission(ctx, tid)
+	if err != nil {
+		return nil, err
 	}
 
 	pmtCode, err := tax.NormalizePaymentType(req.PaymentMethod)
 	if err != nil {
-		return nil, err
+		return nil, invalidRequest(err)
 	}
 	if req.Buyer.PIN != "" {
 		normPin, err := money.NormalizeKRAPIN(req.Buyer.PIN)
 		if err != nil {
-			return nil, fmt.Errorf("buyer PIN: %w", err)
+			return nil, invalidRequest(fmt.Errorf("buyer PIN: %w", err))
 		}
 		req.Buyer.PIN = normPin
 	}
@@ -322,13 +379,13 @@ func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*Invoic
 		PaymentMadeCents: req.PaymentMadeCents,
 	})
 	if err != nil {
-		return nil, err
+		return nil, invalidRequest(err)
 	}
 	if calc.TotalAmountCents <= 0 {
-		return nil, errors.New("invoice total must be positive")
+		return nil, invalidRequest(errors.New("invoice total must be positive"))
 	}
 
-	invcNo, err := e.store.NextInvoiceNumber(ctx, tid, seller.TIN, seller.BranchID, seller.DeviceSerial)
+	invcNo, err := store.AllocateInvoiceNumber(ctx, e.store, tid, seller.TIN, seller.BranchID, seller.DeviceSerial, seller.LastSaleInvcNo)
 	if err != nil {
 		return nil, err
 	}
@@ -356,179 +413,146 @@ func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*Invoic
 		return nil, err
 	}
 	doc := &store.FiscalDocument{
-		ID:                  docID,
-		TenantID:            tid,
-		IdempotencyKey:      req.IdempotencyKey,
-		DocumentType:        store.DocSale,
-		Status:              store.StatusPrepared,
-		TIN:                 seller.TIN,
-		BranchID:            seller.BranchID,
-		DeviceSerial:        seller.DeviceSerial,
-		InvoiceNumber:       invcNo,
-		TraderInvoiceNumber: trdNo,
-		Currency:            currency,
-		TotalTaxableCents:   calc.TotalTaxableCents,
-		TotalTaxCents:       calc.TotalTaxCents,
-		TotalCents:          calc.TotalAmountCents,
-		PaymentMadeCents:    req.PaymentMadeCents,
-		RequestHash:         reqHash,
-		CanonicalSnapshot:   canonBytes,
-		RequestSnapshot:     reqBytes,
-		CreatedAt:           now,
-		UpdatedAt:           now,
+		ID:                     docID,
+		TenantID:               tid,
+		IdempotencyKey:         req.IdempotencyKey,
+		IdempotencyFingerprint: fingerprint,
+		DocumentType:           store.DocSale,
+		TIN:                    seller.TIN,
+		BranchID:               seller.BranchID,
+		DeviceSerial:           seller.DeviceSerial,
+		InvoiceNumber:          invcNo,
+		TraderInvoiceNumber:    trdNo,
+		Currency:               currency,
+		TotalTaxableCents:      calc.TotalTaxableCents,
+		TotalTaxCents:          calc.TotalTaxCents,
+		TotalCents:             calc.TotalAmountCents,
+		PaymentMadeCents:       req.PaymentMadeCents,
+		RequestHash:            reqHash,
+		CanonicalSnapshot:      canonBytes,
+		RequestSnapshot:        reqBytes,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 
 	rec := buildReceiptData(receipt.KindTaxInvoice, seller, req.Buyer, trdNo, "", req.Terms, req.DueDate, req.PONumber, currency, string(pmtCode), req.Remark, calc, nil, oscu.EvidenceNone, now)
 	recBytes, _ := json.Marshal(rec)
 	doc.ReceiptSnapshot = recBytes
 
-	if err := e.store.SaveDocument(ctx, doc); err != nil {
+	existing, err = e.claimNewDocument(ctx, doc)
+	if err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		return replayResult(existing)
 	}
 
 	return e.submitAndFinalize(ctx, doc, oscuReq, seller, &rec, calc)
 }
 
 func (e *Engine) submitAndFinalize(ctx context.Context, doc *store.FiscalDocument, oscuReq *oscu.SaveSaleRequest, seller *store.SellerConfig, rec *receipt.ReceiptData, calc *tax.InvoiceCalculation) (*InvoiceResult, error) {
-	doc.AttemptCount++
-	doc.Status = store.StatusSubmitting
-	doc.UpdatedAt = e.now().UTC()
-	_ = e.store.SaveDocument(ctx, doc)
-
+	claimed := *doc
 	resp, err := e.oscu.SaveTrnsSalesOsdc(ctx, oscuReq)
-	attID, _ := randID("att")
-	if err != nil {
-		var rej *oscu.RejectionError
-		if errors.As(err, &rej) {
-			doc.Status = store.StatusRejected
-			doc.LastErrorCode = rej.Code
-			doc.LastError = rej.Message
-			doc.UpdatedAt = e.now().UTC()
-			_ = e.store.SaveDocument(ctx, doc)
-			_ = e.store.SaveAttempt(ctx, &store.FiscalAttempt{
-				ID: attID, TenantID: doc.TenantID, DocumentID: doc.ID,
-				AttemptNumber: doc.AttemptCount, Outcome: "REJECTED",
-				ErrorCode: rej.Code, ErrorMessage: rej.Message, CreatedAt: e.now().UTC(),
-			})
-			_, _ = e.audit.Record(ctx, audit.Event{
-				TenantID: doc.TenantID, ActorID: "system", Action: "fiscal.rejected",
-				ResourceType: "fiscal_document", ResourceID: doc.ID, Outcome: "rejected",
-				Details: map[string]any{"invc_no": doc.InvoiceNumber, "code": rej.Code, "msg": rej.Message},
-			})
-			if e.hooks.OnRejected != nil {
-				e.hooks.OnRejected(ctx, doc, rej)
-			}
-			return &InvoiceResult{Document: doc, Calculation: calc, Receipt: rec}, rej
-		}
+	// A disconnected caller cannot cancel recording a provider outcome.
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 
-		// Uncertain transport/network error -> RECONCILIATION_REQUIRED (never blind retry)
+	var rejection *oscu.RejectionError
+	doc.UpdatedAt = e.now().UTC()
+	doc.LastErrorCode, doc.LastError = "", ""
+	doc.ReconcileRequired = false
+	switch {
+	case errors.As(err, &rejection) && rejection != nil && oscu.DefiniteSaleRejection(rejection.Code):
+		info := tax.LookupResultCode(rejection.Code)
+		rejection = &oscu.RejectionError{
+			Endpoint: oscu.PathSaveTrnsSalesOsdc, Code: rejection.Code, Message: info.Meaning, Info: info,
+		}
+		err = rejection
+		doc.Status = store.StatusRejected
+		doc.LastErrorCode, doc.LastError = rejection.Code, rejection.Message
+	case err != nil || resp == nil || resp.ResultCode != oscu.ResultSuccess:
 		doc.Status = store.StatusReconciliationRequired
 		doc.ReconcileRequired = true
-		doc.LastErrorCode = "SUBMISSION_UNCONFIRMED"
-		doc.LastError = err.Error()
-		doc.UpdatedAt = e.now().UTC()
-		_ = e.store.SaveDocument(ctx, doc)
-		_ = e.store.SaveAttempt(ctx, &store.FiscalAttempt{
-			ID: attID, TenantID: doc.TenantID, DocumentID: doc.ID,
-			AttemptNumber: doc.AttemptCount, Outcome: "UNKNOWN",
-			ErrorCode: "SUBMISSION_UNCONFIRMED", ErrorMessage: err.Error(), CreatedAt: e.now().UTC(),
-		})
-		_, _ = e.audit.Record(ctx, audit.Event{
-			TenantID: doc.TenantID, ActorID: "system", Action: "fiscal.reconcile_required",
-			ResourceType: "fiscal_document", ResourceID: doc.ID, Outcome: "unknown",
-			Details: map[string]any{"invc_no": doc.InvoiceNumber, "error": err.Error()},
-		})
-		if e.hooks.OnReconciliationRequired != nil {
-			e.hooks.OnReconciliationRequired(ctx, doc, err.Error())
+		doc.LastErrorCode, doc.LastError = "SUBMISSION_UNCONFIRMED", ErrSubmissionPending.Error()
+		err = errors.Join(ErrSubmissionPending, err)
+	default:
+		// The typed response contains fiscal evidence and no communication key field.
+		safeResponse := *resp
+		safeResponse.ResultMsg = tax.LookupResultCode(oscu.ResultSuccess).Meaning
+		doc.ResponseSnapshot, _ = json.Marshal(safeResponse)
+		doc.Evidence, doc.EvidenceComplete = extractEvidence(seller, doc.InvoiceNumber, &safeResponse, e.oscu.EvidenceSource(), e.oscu.Environment())
+		if doc.EvidenceComplete {
+			doc.Status = store.StatusAccepted
+			acceptedAt := doc.UpdatedAt
+			doc.AcceptedAt = &acceptedAt
+		} else {
+			doc.Status = store.StatusReconciliationRequired
+			doc.ReconcileRequired = true
+			doc.LastErrorCode, doc.LastError = "INCOMPLETE_EVIDENCE", "OSCU returned incomplete control-unit evidence"
+			err = fmt.Errorf("%w: %s", ErrSubmissionPending, doc.LastError)
 		}
-		return &InvoiceResult{Document: doc, Calculation: calc, Receipt: rec}, err
+	}
+	finalReceipt := *rec
+	applyDocumentEvidence(&finalReceipt, doc)
+	doc.ReceiptSnapshot, _ = json.Marshal(&finalReceipt)
+	saveErr := e.withFiscalDocuments(persistCtx, doc.TenantID, func(docs store.FiscalDocuments) error {
+		current, err := docs.GetDocument(persistCtx, doc.TenantID, doc.ID)
+		if err != nil {
+			return err
+		}
+		if current.Status != store.StatusSubmitting || current.AttemptCount != doc.AttemptCount {
+			return errors.New("fiscal state changed during submission")
+		}
+		return docs.SaveDocument(persistCtx, doc)
+	})
+	if saveErr != nil {
+		return &InvoiceResult{Document: &claimed, Calculation: calc, Receipt: rec},
+			fmt.Errorf("%w: persist outcome: %w", ErrSubmissionPending, saveErr)
 	}
 
-	respBytes, _ := json.Marshal(resp)
-	doc.ResponseSnapshot = respBytes
-
-	ev, complete := extractEvidence(seller, doc.InvoiceNumber, resp, e.oscu.EvidenceSource(), e.oscu.Environment())
-	doc.Evidence = ev
-	doc.EvidenceComplete = complete
-	if !complete {
-		doc.Status = store.StatusReconciliationRequired
-		doc.ReconcileRequired = true
-		doc.LastErrorCode = "INCOMPLETE_EVIDENCE"
-		doc.LastError = "KRA returned 000 but SCU evidence fields were incomplete"
-		doc.UpdatedAt = e.now().UTC()
-		_ = e.store.SaveDocument(ctx, doc)
-		_ = e.store.SaveAttempt(ctx, &store.FiscalAttempt{
-			ID: attID, TenantID: doc.TenantID, DocumentID: doc.ID,
-			AttemptNumber: doc.AttemptCount, Outcome: "INCOMPLETE_EVIDENCE",
-			ErrorCode: "INCOMPLETE_EVIDENCE", ErrorMessage: doc.LastError, CreatedAt: e.now().UTC(),
-		})
+	attemptErr := e.store.SaveAttempt(persistCtx, &store.FiscalAttempt{
+		ID: fmt.Sprintf("%s_%d", doc.ID, doc.AttemptCount), TenantID: doc.TenantID, DocumentID: doc.ID,
+		AttemptNumber: doc.AttemptCount, Outcome: string(doc.Status), ErrorCode: doc.LastErrorCode,
+		ErrorMessage: doc.LastError, CreatedAt: doc.UpdatedAt,
+	})
+	action := "fiscal." + strings.ToLower(string(doc.Status))
+	_, auditErr := e.audit.Record(persistCtx, audit.Event{
+		TenantID: doc.TenantID, ActorID: "system", Action: action,
+		ResourceType: "fiscal_document", ResourceID: doc.ID,
+		Outcome: strings.ToLower(string(doc.Status)),
+		Details: map[string]any{
+			"invc_no":     doc.InvoiceNumber,
+			"total_cents": doc.TotalCents,
+			"code":        doc.LastErrorCode,
+		},
+	})
+	switch doc.Status {
+	case store.StatusAccepted:
+		if doc.DocumentType == store.DocCreditNote {
+			if e.hooks.OnCreditNoteAccepted != nil {
+				e.hooks.OnCreditNoteAccepted(ctx, doc, &finalReceipt)
+			}
+		} else if e.hooks.OnAccepted != nil {
+			e.hooks.OnAccepted(ctx, doc, &finalReceipt)
+		}
+		if webhookErr := e.dispatchOutboundWebhook(ctx, doc); webhookErr != nil {
+			_, deliveryAuditErr := e.audit.Record(persistCtx, audit.Event{
+				TenantID: doc.TenantID, ActorID: "system", Action: "webhook.delivery_failed",
+				ResourceType: "fiscal_document", ResourceID: doc.ID, Outcome: "failed",
+				Details: map[string]any{"error": webhookErr.Error()},
+			})
+			auditErr = errors.Join(auditErr, deliveryAuditErr)
+		}
+	case store.StatusRejected:
+		if e.hooks.OnRejected != nil {
+			e.hooks.OnRejected(ctx, doc, rejection)
+		}
+	case store.StatusReconciliationRequired:
 		if e.hooks.OnReconciliationRequired != nil {
 			e.hooks.OnReconciliationRequired(ctx, doc, doc.LastError)
 		}
-		return &InvoiceResult{Document: doc, Calculation: calc, Receipt: rec}, errors.New(doc.LastError)
 	}
-
-	acceptedAt := e.now().UTC()
-	doc.Status = store.StatusAccepted
-	doc.ReconcileRequired = false
-	doc.LastErrorCode = ""
-	doc.LastError = ""
-	doc.AcceptedAt = &acceptedAt
-	doc.UpdatedAt = acceptedAt
-
-	rec.EvidenceSource = ev.Source
-	rec.IsLocalFixture = ev.Source == oscu.EvidenceLocalFixture
-	rec.IsTaxInvoice = doc.DocumentType == store.DocSale
-	if doc.DocumentType == store.DocCreditNote {
-		rec.Kind = receipt.KindCreditNote
-	} else {
-		rec.Kind = receipt.KindTaxInvoice
-	}
-	scuDateDisplay := ev.SCUDateTime
-	if parsed, perr := money.ParseKRADateTime(ev.SCUDateTime); perr == nil {
-		scuDateDisplay = money.FormatSCUDisplay(parsed)
-	}
-	rec.SCU = &receipt.SCUInfo{
-		DateBySCU:            scuDateDisplay,
-		ControlUnitNumber:    ev.ControlUnitNumber,
-		ControlUnitInvoiceNo: ev.ControlUnitInvoiceNo,
-		InternalData:         money.FormatKRABlocks(ev.InternalData),
-		ReceiptSignature:     money.FormatKRABlocks(ev.ReceiptSignature),
-		VerificationURL:      ev.VerificationURL,
-		QRHint:               "Scan the QR code to connect with KRA and verify the document.",
-	}
-	rec.NormalizeTruthfulness()
-	recBytes, _ := json.Marshal(rec)
-	doc.ReceiptSnapshot = recBytes
-
-	if err := e.store.SaveDocument(ctx, doc); err != nil {
-		return nil, err
-	}
-	_ = e.store.SaveAttempt(ctx, &store.FiscalAttempt{
-		ID: attID, TenantID: doc.TenantID, DocumentID: doc.ID,
-		AttemptNumber: doc.AttemptCount, Outcome: "ACCEPTED", CreatedAt: acceptedAt,
-	})
-	_, _ = e.audit.Record(ctx, audit.Event{
-		TenantID: doc.TenantID, ActorID: "system", Action: "fiscal.accepted",
-		ResourceType: "fiscal_document", ResourceID: doc.ID,
-		Details: map[string]any{
-			"invc_no":     doc.InvoiceNumber,
-			"cu_invoice":  ev.ControlUnitInvoiceNo,
-			"total_cents": doc.TotalCents,
-			"source":      ev.Source,
-		},
-	})
-
-	if doc.DocumentType == store.DocCreditNote {
-		if e.hooks.OnCreditNoteAccepted != nil {
-			e.hooks.OnCreditNoteAccepted(ctx, doc, rec)
-		}
-	} else if e.hooks.OnAccepted != nil {
-		e.hooks.OnAccepted(ctx, doc, rec)
-	}
-	e.dispatchOutboundWebhook(ctx, doc)
-
-	return &InvoiceResult{Document: doc, Calculation: calc, Receipt: rec}, nil
+	return &InvoiceResult{Document: doc, Calculation: calc, Receipt: &finalReceipt}, errors.Join(err, attemptErr, auditErr)
 }
 
 // CreditNoteRequest issues a full or explicit-line partial Credit Note against an ACCEPTED invoice.
@@ -545,79 +569,65 @@ type CreditNoteRequest struct {
 // IssueCreditNote creates and submits a KRA Credit Note (rcptTyCd="R") linked to orgInvcNo.
 func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*InvoiceResult, error) {
 	tid := e.tenantOrDefault(req.TenantID)
-	if req.IdempotencyKey != "" {
-		if existing, err := e.store.GetDocumentByIdempotencyKey(ctx, tid, req.IdempotencyKey); err == nil {
-			var rec receipt.ReceiptData
-			_ = json.Unmarshal(existing.ReceiptSnapshot, &rec)
-			return &InvoiceResult{Document: existing, Receipt: &rec}, nil
+	req.TenantID = tid
+	if err := validateInvoiceIdentifiers(tid, req.IdempotencyKey, req.TraderInvoiceNo); err != nil {
+		return nil, invalidRequest(err)
+	}
+	var fingerprint string
+	if req.OriginalDocumentID != "" || len(req.Lines) > 0 {
+		var err error
+		fingerprint, err = fiscalFingerprint(req.IdempotencyKey, req)
+		if err != nil {
+			return nil, err
 		}
+	}
+	existing, err := findReplay(ctx, e.store, tid, req.IdempotencyKey, fingerprint, store.DocCreditNote)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return replayResult(existing)
 	}
 
 	orig, err := e.store.GetDocument(ctx, tid, req.OriginalDocumentID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil, ErrOriginalNotAccepted
+	}
+	if err != nil {
+		return nil, err
 	}
 	if orig.DocumentType != store.DocSale || orig.Status != store.StatusAccepted {
 		return nil, ErrOriginalNotAccepted
 	}
 
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.sellerForSubmission(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
+	}
+	if !matchesDevice(orig, seller) {
+		return nil, errors.New("credit note requires the original invoice's OSCU device")
 	}
 	reasonCode, err := tax.NormalizeRefundReason(req.RefundReasonCode)
 	if err != nil {
-		return nil, err
+		return nil, invalidRequest(err)
 	}
 
-	// Calculate remaining creditable balance across prior accepted credit notes
-	allDocs, err := e.store.ListDocuments(ctx, store.Filter{TenantID: tid, DocumentType: store.DocCreditNote})
-	if err != nil {
-		return nil, err
-	}
-	var alreadyCredited int64
-	for _, d := range allDocs {
-		if d.OriginalDocumentID == orig.ID && d.Status == store.StatusAccepted {
-			alreadyCredited += d.TotalCents
-		}
-	}
-
-	lines := req.Lines
-	if len(lines) == 0 {
-		// Full credit: reconstruct lines from original canonical snapshot
-		var origCalc tax.InvoiceCalculation
-		if err := json.Unmarshal(orig.CanonicalSnapshot, &origCalc); err != nil {
+	var calc *tax.InvoiceCalculation
+	if len(req.Lines) == 0 {
+		// Reverse the original cent amounts and rates, even after policy changes.
+		calc = new(tax.InvoiceCalculation)
+		if err := json.Unmarshal(orig.CanonicalSnapshot, calc); err != nil {
 			return nil, fmt.Errorf("decode original snapshot: %w", err)
 		}
-		for _, l := range origCalc.Lines {
-			lines = append(lines, tax.PriceInput{
-				ItemCode:           l.ItemCode,
-				ClassificationCode: l.ClassificationCode,
-				Description:        l.Description,
-				PackageUnit:        l.PackageUnit,
-				QuantityUnit:       l.QuantityUnit,
-				UnitPriceCents:     l.TaxableCents,
-				QuantityMilli:      l.QuantityMilli,
-				TaxType:            l.TaxType,
-				PriceMode:          tax.PriceExclusive,
-			})
-			// Use 1 unit with TaxableCents if qty != 1000 so line totals match exactly
-			if l.QuantityMilli != 1000 {
-				lines[len(lines)-1].UnitPriceCents = l.TaxableCents
-				lines[len(lines)-1].QuantityMilli = 1000
-			}
+		calc.PaymentMadeCents, calc.BalanceDueCents = 0, calc.TotalAmountCents
+	} else {
+		calc, err = e.policy.CalculateInvoice(tax.InvoiceInput{Lines: req.Lines})
+		if err != nil {
+			return nil, invalidRequest(err)
 		}
 	}
 
-	calc, err := e.policy.CalculateInvoice(tax.InvoiceInput{Lines: lines})
-	if err != nil {
-		return nil, err
-	}
-	if alreadyCredited+calc.TotalAmountCents > orig.TotalCents {
-		return nil, fmt.Errorf("%w: remaining=%d requested=%d", ErrCreditExceedsBalance, orig.TotalCents-alreadyCredited, calc.TotalAmountCents)
-	}
-
-	invcNo, err := e.store.NextInvoiceNumber(ctx, tid, seller.TIN, seller.BranchID, seller.DeviceSerial)
+	invcNo, err := store.AllocateInvoiceNumber(ctx, e.store, tid, seller.TIN, seller.BranchID, seller.DeviceSerial, seller.LastSaleInvcNo)
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +637,9 @@ func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*I
 	}
 
 	var origRec receipt.ReceiptData
-	_ = json.Unmarshal(orig.ReceiptSnapshot, &origRec)
+	if err := json.Unmarshal(orig.ReceiptSnapshot, &origRec); err != nil {
+		return nil, fmt.Errorf("decode original receipt: %w", err)
+	}
 
 	now := e.now().UTC()
 	oscuReq := buildOSCUSaleRequest(seller, invcNo, orig.InvoiceNumber, trdNo, tax.ReceiptCreditNote, tax.PaymentCash, string(reasonCode), origRec.Buyer, calc, now, req.Remark)
@@ -640,34 +652,38 @@ func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*I
 		return nil, err
 	}
 	doc := &store.FiscalDocument{
-		ID:                  docID,
-		TenantID:            tid,
-		IdempotencyKey:      req.IdempotencyKey,
-		DocumentType:        store.DocCreditNote,
-		Status:              store.StatusPrepared,
-		TIN:                 seller.TIN,
-		BranchID:            seller.BranchID,
-		DeviceSerial:        seller.DeviceSerial,
-		InvoiceNumber:       invcNo,
-		OriginalInvoiceNo:   orig.InvoiceNumber,
-		OriginalDocumentID:  orig.ID,
-		TraderInvoiceNumber: trdNo,
-		Currency:            orig.Currency,
-		TotalTaxableCents:   calc.TotalTaxableCents,
-		TotalTaxCents:       calc.TotalTaxCents,
-		TotalCents:          calc.TotalAmountCents,
-		RequestHash:         hex.EncodeToString(sum[:]),
-		CanonicalSnapshot:   canonBytes,
-		RequestSnapshot:     reqBytes,
-		CreatedAt:           now,
-		UpdatedAt:           now,
+		ID:                     docID,
+		TenantID:               tid,
+		IdempotencyKey:         req.IdempotencyKey,
+		IdempotencyFingerprint: fingerprint,
+		DocumentType:           store.DocCreditNote,
+		TIN:                    seller.TIN,
+		BranchID:               seller.BranchID,
+		DeviceSerial:           seller.DeviceSerial,
+		InvoiceNumber:          invcNo,
+		OriginalInvoiceNo:      orig.InvoiceNumber,
+		OriginalDocumentID:     orig.ID,
+		TraderInvoiceNumber:    trdNo,
+		Currency:               orig.Currency,
+		TotalTaxableCents:      calc.TotalTaxableCents,
+		TotalTaxCents:          calc.TotalTaxCents,
+		TotalCents:             calc.TotalAmountCents,
+		RequestHash:            hex.EncodeToString(sum[:]),
+		CanonicalSnapshot:      canonBytes,
+		RequestSnapshot:        reqBytes,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 
 	rec := buildReceiptData(receipt.KindCreditNote, seller, origRec.Buyer, trdNo, orig.TraderInvoiceNumber, "", "", "", orig.Currency, "01", req.Remark, calc, nil, oscu.EvidenceNone, now)
 	recBytes, _ := json.Marshal(rec)
 	doc.ReceiptSnapshot = recBytes
-	if err := e.store.SaveDocument(ctx, doc); err != nil {
+	existing, err = e.claimNewDocument(ctx, doc)
+	if err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		return replayResult(existing)
 	}
 
 	return e.submitAndFinalize(ctx, doc, oscuReq, seller, &rec, calc)
@@ -677,30 +693,48 @@ func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*I
 // Refuses RECONCILIATION_REQUIRED with ErrBlindRetry.
 func (e *Engine) RetryDocument(ctx context.Context, tenantID, docID string) (*InvoiceResult, error) {
 	tid := e.tenantOrDefault(tenantID)
-	doc, err := e.store.GetDocument(ctx, tid, docID)
-	if err != nil {
-		return nil, err
-	}
-	if doc.Status == store.StatusReconciliationRequired || doc.Status == store.StatusManualReview {
-		return nil, ErrBlindRetry
-	}
-	if doc.Status != store.StatusRejected {
-		return nil, ErrNotRetryable
-	}
-	seller, err := e.store.GetSeller(ctx, tid)
-	if err != nil {
-		return nil, ErrSellerNotConfigured
-	}
+	var res *InvoiceResult
 	var oscuReq oscu.SaveSaleRequest
-	if err := json.Unmarshal(doc.RequestSnapshot, &oscuReq); err != nil {
+	seller, sellerErr := e.sellerForSubmission(ctx, tid)
+	err := e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
+		doc, err := docs.GetDocument(ctx, tid, docID)
+		if err != nil {
+			return err
+		}
+		switch doc.Status {
+		case store.StatusPrepared, store.StatusSubmitting, store.StatusReconciliationRequired, store.StatusManualReview:
+			return ErrBlindRetry
+		case store.StatusRejected:
+		default:
+			return ErrNotRetryable
+		}
+		if sellerErr != nil {
+			return sellerErr
+		}
+		if !matchesDevice(doc, seller) {
+			return errors.New("retry requires the original OSCU device")
+		}
+		sum := sha256.Sum256(doc.RequestSnapshot)
+		if hex.EncodeToString(sum[:]) != doc.RequestHash {
+			return errors.New("stored fiscal request failed integrity verification")
+		}
+		if err := json.Unmarshal(doc.RequestSnapshot, &oscuReq); err != nil {
+			return fmt.Errorf("decode stored OSCU request: %w", err)
+		}
+		oscuReq.CmcKey = ""
+		res, err = storedResult(doc)
+		if err != nil {
+			return err
+		}
+		if res.Receipt == nil || res.Calculation == nil {
+			return errors.New("stored fiscal document has missing snapshots")
+		}
+		return e.claimDocument(ctx, docs, doc)
+	})
+	if err != nil {
 		return nil, err
 	}
-	var calc tax.InvoiceCalculation
-	_ = json.Unmarshal(doc.CanonicalSnapshot, &calc)
-	var rec receipt.ReceiptData
-	_ = json.Unmarshal(doc.ReceiptSnapshot, &rec)
-
-	return e.submitAndFinalize(ctx, doc, &oscuReq, seller, &rec, &calc)
+	return e.submitAndFinalize(ctx, res.Document, &oscuReq, seller, res.Receipt, res.Calculation)
 }
 
 // ReconcileDecision records an explicit operator resolution for an uncertain outcome.
@@ -717,50 +751,72 @@ type ReconcileDecision struct {
 func (e *Engine) ReconcileDocument(ctx context.Context, dec ReconcileDecision) (*store.FiscalDocument, error) {
 	tid := e.tenantOrDefault(dec.TenantID)
 	if strings.TrimSpace(dec.Reason) == "" {
-		return nil, errors.New("reconciliation reason is required")
+		return nil, invalidRequest(errors.New("reconciliation reason is required"))
 	}
-	doc, err := e.store.GetDocument(ctx, tid, dec.DocumentID)
+	var doc *store.FiscalDocument
+	err := e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
+		var err error
+		doc, err = docs.GetDocument(ctx, tid, dec.DocumentID)
+		if err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		switch doc.Status {
+		case store.StatusReconciliationRequired, store.StatusManualReview:
+		case store.StatusPrepared, store.StatusSubmitting:
+			if now.Sub(doc.UpdatedAt) < staleSubmissionAge {
+				return ErrNotReconcilable
+			}
+		default:
+			return ErrNotReconcilable
+		}
+		switch strings.ToUpper(strings.TrimSpace(dec.Decision)) {
+		case "NOT_SUBMITTED", "REJECTED":
+			doc.Status = store.StatusRejected
+			doc.ReconcileRequired = false
+		case "OPERATOR_ACCEPTED":
+			if dec.Evidence == nil || !completeEvidence(*dec.Evidence) {
+				return invalidRequest(errors.New("OPERATOR_ACCEPTED requires complete SCU evidence"))
+			}
+			doc.Evidence = *dec.Evidence
+			doc.Evidence.Source = oscu.EvidenceOperator
+			switch e.oscu.Environment() {
+			case oscu.EnvLocal:
+				doc.Evidence.Source = oscu.EvidenceLocalFixture
+			case oscu.EnvSandbox:
+				doc.Evidence.Source = oscu.EvidenceSandbox
+			}
+			doc.EvidenceComplete = true
+			doc.Status = store.StatusAccepted
+			doc.ReconcileRequired = false
+			doc.AcceptedAt = &now
+			doc.LastErrorCode, doc.LastError = "", ""
+		case "UNRESOLVED":
+			doc.Status = store.StatusManualReview
+			doc.ReconcileRequired = true
+		default:
+			return invalidRequest(fmt.Errorf("unknown reconciliation decision %q", dec.Decision))
+		}
+		doc.ReconcileReason, doc.UpdatedAt = dec.Reason, now
+		if len(doc.ReceiptSnapshot) > 0 {
+			var rec receipt.ReceiptData
+			if err := json.Unmarshal(doc.ReceiptSnapshot, &rec); err != nil {
+				return fmt.Errorf("decode stored receipt: %w", err)
+			}
+			applyDocumentEvidence(&rec, doc)
+			doc.ReceiptSnapshot, _ = json.Marshal(&rec)
+		}
+		return docs.SaveDocument(ctx, doc)
+	})
 	if err != nil {
 		return nil, err
 	}
-	switch strings.ToUpper(strings.TrimSpace(dec.Decision)) {
-	case "NOT_SUBMITTED":
-		doc.Status = store.StatusRejected
-		doc.ReconcileRequired = false
-		doc.ReconcileReason = dec.Reason
-	case "REJECTED":
-		doc.Status = store.StatusRejected
-		doc.ReconcileRequired = false
-		doc.ReconcileReason = dec.Reason
-	case "OPERATOR_ACCEPTED":
-		if dec.Evidence == nil || strings.TrimSpace(dec.Evidence.ReceiptSignature) == "" || strings.TrimSpace(dec.Evidence.InternalData) == "" {
-			return nil, errors.New("OPERATOR_ACCEPTED requires complete SCU evidence")
-		}
-		doc.Evidence = *dec.Evidence
-		doc.Evidence.Source = oscu.EvidenceOperator
-		doc.EvidenceComplete = true
-		doc.Status = store.StatusAccepted
-		doc.ReconcileRequired = false
-		doc.ReconcileReason = dec.Reason
-		now := e.now().UTC()
-		doc.AcceptedAt = &now
-	case "UNRESOLVED":
-		doc.Status = store.StatusManualReview
-		doc.ReconcileRequired = true
-		doc.ReconcileReason = dec.Reason
-	default:
-		return nil, fmt.Errorf("unknown reconciliation decision %q", dec.Decision)
-	}
-	doc.UpdatedAt = e.now().UTC()
-	if err := e.store.SaveDocument(ctx, doc); err != nil {
-		return nil, err
-	}
-	_, _ = e.audit.Record(ctx, audit.Event{
+	_, err = e.audit.Record(ctx, audit.Event{
 		TenantID: tid, ActorID: dec.ActorID, Action: "fiscal.reconcile",
 		ResourceType: "fiscal_document", ResourceID: doc.ID,
 		Details: map[string]any{"decision": dec.Decision, "reason": dec.Reason, "status": doc.Status},
 	})
-	return doc, nil
+	return doc, err
 }
 
 // RenderReceipt renders a stored document in the requested format:
@@ -775,7 +831,7 @@ func (e *Engine) RenderReceipt(ctx context.Context, tenantID, docID, format stri
 	if err := json.Unmarshal(doc.ReceiptSnapshot, &rec); err != nil {
 		return nil, "", err
 	}
-	rec.NormalizeTruthfulness()
+	applyDocumentEvidence(&rec, doc)
 
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "", "json":
@@ -800,28 +856,28 @@ func (e *Engine) RenderReceipt(ctx context.Context, tenantID, docID, format stri
 		b, err := receipt.RenderESCPOS(rec, 32)
 		return b, "application/octet-stream", err
 	default:
-		return nil, "", fmt.Errorf("unsupported receipt format %q (use json, pdf, html, thermal80, thermal58, escpos80, escpos58)", format)
+		return nil, "", invalidRequest(fmt.Errorf("unsupported receipt format %q (use json, pdf, html, thermal80, thermal58, escpos80, escpos58)", format))
 	}
 }
 
 // VATReturnReport summarizes iTax VAT3 figures for a tenant over a time range.
 type VATReturnReport struct {
-	TenantID               string `json:"tenant_id"`
-	SaleCount              int    `json:"sale_count"`
-	CreditNoteCount        int    `json:"credit_note_count"`
-	PurchaseCount          int    `json:"purchase_count"`
-	OutputStandardTaxable  int64  `json:"output_standard_taxable_cents"`
-	OutputStandardVAT      int64  `json:"output_standard_vat_cents"`
-	OutputZeroRated        int64  `json:"output_zero_rated_cents"`
-	OutputExempt           int64  `json:"output_exempt_cents"`
-	OutputNonVAT           int64  `json:"output_non_vat_cents"`
-	OutputReducedTaxable   int64  `json:"output_reduced_taxable_cents"`
-	OutputReducedVAT       int64  `json:"output_reduced_vat_cents"`
-	TotalOutputVAT         int64  `json:"total_output_vat_cents"`
-	InputTaxable           int64  `json:"input_taxable_cents"`
-	TotalInputVAT          int64  `json:"total_input_vat_cents"`
-	NetVATPayable          int64  `json:"net_vat_payable_cents"`
-	CreditCarriedForward   int64  `json:"credit_carried_forward_cents"`
+	TenantID              string `json:"tenant_id"`
+	SaleCount             int    `json:"sale_count"`
+	CreditNoteCount       int    `json:"credit_note_count"`
+	PurchaseCount         int    `json:"purchase_count"`
+	OutputStandardTaxable int64  `json:"output_standard_taxable_cents"`
+	OutputStandardVAT     int64  `json:"output_standard_vat_cents"`
+	OutputZeroRated       int64  `json:"output_zero_rated_cents"`
+	OutputExempt          int64  `json:"output_exempt_cents"`
+	OutputNonVAT          int64  `json:"output_non_vat_cents"`
+	OutputReducedTaxable  int64  `json:"output_reduced_taxable_cents"`
+	OutputReducedVAT      int64  `json:"output_reduced_vat_cents"`
+	TotalOutputVAT        int64  `json:"total_output_vat_cents"`
+	InputTaxable          int64  `json:"input_taxable_cents"`
+	TotalInputVAT         int64  `json:"total_input_vat_cents"`
+	NetVATPayable         int64  `json:"net_vat_payable_cents"`
+	CreditCarriedForward  int64  `json:"credit_carried_forward_cents"`
 }
 
 // VATReturnSummary computes iTax VAT3 output VAT (sales minus credit notes) and input VAT (purchases).
@@ -839,8 +895,8 @@ func (e *Engine) VATReturnSummary(ctx context.Context, tenantID string, from, to
 	rep := &VATReturnReport{TenantID: tid, PurchaseCount: len(purchases)}
 	for _, d := range docs {
 		var calc tax.InvoiceCalculation
-		if len(d.CanonicalSnapshot) > 0 {
-			_ = json.Unmarshal(d.CanonicalSnapshot, &calc)
+		if err := json.Unmarshal(d.CanonicalSnapshot, &calc); err != nil {
+			return nil, fmt.Errorf("decode fiscal document %s for VAT report: %w", d.ID, err)
 		}
 		sign := int64(1)
 		if d.DocumentType == store.DocCreditNote {
@@ -876,8 +932,14 @@ func (e *Engine) VATReturnSummary(ctx context.Context, tenantID string, from, to
 // deduplicates replay events, and records an audit entry.
 func (e *Engine) ProcessInboundCallback(ctx context.Context, tenantID string, body []byte, signatureHeader string) error {
 	tid := e.tenantOrDefault(tenantID)
+	if err := store.ValidateTenantID(tid); err != nil {
+		return invalidRequest(err)
+	}
+	if len(body) == 0 {
+		return invalidRequest(errors.New("webhook body is empty"))
+	}
 	secret := strings.TrimSpace(e.webhooks.InboundSecret)
-	if secret == "" && !e.webhooks.AllowUnauthenticatedInbound {
+	if secret == "" && !(e.webhooks.AllowUnauthenticatedInbound && e.oscu.Environment() == oscu.EnvLocal) {
 		return ErrWebhookNotConfigured
 	}
 	if secret != "" {
@@ -886,19 +948,21 @@ func (e *Engine) ProcessInboundCallback(ctx context.Context, tenantID string, bo
 		}
 	}
 	sum := sha256.Sum256(body)
-	evKey := hex.EncodeToString(sum[:16])
-	if has, err := e.store.HasWebhookEvent(ctx, "kra_oscu", evKey); err == nil && has {
-		return nil // idempotent replay
+	if tid == e.defaultTenant {
+		// Preserve replay detection for callbacks recorded before tenant-scoped keys.
+		if exists, err := e.store.HasWebhookEvent(ctx, "kra_oscu", hex.EncodeToString(sum[:16])); err != nil || exists {
+			return err
+		}
 	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
+	tenantHash := sha256.Sum256([]byte(tid))
+	evKey := hex.EncodeToString(tenantHash[:]) + "." + hex.EncodeToString(sum[:])
+	return e.audit.RecordWebhook(ctx, &store.WebhookRecord{
 		ID: evKey, Provider: "kra_oscu", EventKey: evKey, TenantID: tid, ReceivedAt: e.now().UTC(),
-	})
-	_, _ = e.audit.Record(ctx, audit.Event{
+	}, audit.Event{
 		TenantID: tid, ActorID: "kra_webhook", Action: "webhook.oscu_callback",
 		ResourceType: "webhook", ResourceID: evKey,
 		Details: map[string]any{"bytes": len(body)},
 	})
-	return nil
 }
 
 func verifyHMACSHA256(body []byte, secret, header string) bool {
@@ -912,37 +976,41 @@ func verifyHMACSHA256(body []byte, secret, header string) bool {
 	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(expected))
 }
 
-func (e *Engine) dispatchOutboundWebhook(ctx context.Context, doc *store.FiscalDocument) {
+func (e *Engine) dispatchOutboundWebhook(ctx context.Context, doc *store.FiscalDocument) error {
 	if strings.TrimSpace(e.webhooks.OutboundURL) == "" {
-		return
+		return nil
 	}
 	payload, err := json.Marshal(map[string]any{
-		"event":        "fiscal.accepted",
-		"tenant_id":    doc.TenantID,
-		"document_id":  doc.ID,
-		"invoice_no":   doc.InvoiceNumber,
-		"status":       doc.Status,
-		"total_cents":  doc.TotalCents,
-		"evidence":     doc.Evidence,
-		"timestamp":    e.now().UTC(),
+		"event":       "fiscal.accepted",
+		"tenant_id":   doc.TenantID,
+		"document_id": doc.ID,
+		"invoice_no":  doc.InvoiceNumber,
+		"status":      doc.Status,
+		"total_cents": doc.TotalCents,
+		"evidence":    doc.Evidence,
+		"timestamp":   e.now().UTC(),
 	})
 	if err != nil {
-		return
+		return errors.New("could not encode fiscal webhook")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.webhooks.OutboundURL, bytes.NewReader(payload))
 	if err != nil {
-		return
+		return errors.New("could not construct fiscal webhook")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if e.webhooks.OutboundSecret != "" {
-		mac := hmac.New(sha256.New, []byte(e.webhooks.OutboundSecret))
-		mac.Write(payload)
-		req.Header.Set("X-KTC-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	}
+	mac := hmac.New(sha256.New, []byte(e.webhooks.OutboundSecret))
+	mac.Write(payload)
+	req.Header.Set("X-KTC-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	resp, err := e.httpClient.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
+	if err != nil {
+		return errors.New("could not deliver fiscal webhook")
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook returned HTTP status %d", resp.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -951,9 +1019,9 @@ func (e *Engine) dispatchOutboundWebhook(ctx context.Context, doc *store.FiscalD
 
 func (e *Engine) RegisterItem(ctx context.Context, tenantID string, req oscu.SaveItemRequest) (*oscu.BaseResponse, error) {
 	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
 	req.TIN = seller.TIN
 	req.BranchID = seller.BranchID
@@ -982,21 +1050,22 @@ func (e *Engine) RegisterItem(ctx context.Context, tenantID string, req oscu.Sav
 	if err != nil {
 		return nil, err
 	}
-	_ = e.store.SaveItem(ctx, &store.CatalogItem{
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err = e.store.SaveItem(writeCtx, &store.CatalogItem{
 		TenantID: tid, ItemCode: req.ItemCode, ItemClassCode: req.ItemClassCode,
 		ItemTypeCode: req.ItemTypeCode, ItemName: req.ItemName, OriginNation: req.OriginNation,
 		PackageUnit: req.PackageUnit, QuantityUnit: req.QuantityUnit, TaxType: req.TaxType,
 		DefaultPriceCents: int64(req.DefaultPrice), UpdatedAt: e.now().UTC(),
 	})
-	return resp, nil
+	return resp, err
 }
-
 
 func (e *Engine) RecordPurchase(ctx context.Context, tenantID string, req oscu.InsertPurchaseRequest) (*oscu.BaseResponse, error) {
 	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
 	req.TIN = seller.TIN
 	req.BranchID = seller.BranchID
@@ -1007,23 +1076,30 @@ func (e *Engine) RecordPurchase(ctx context.Context, tenantID string, req oscu.I
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := json.Marshal(req)
-	id, _ := randID("pur")
-	_ = e.store.SavePurchase(ctx, &store.PurchaseRecord{
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return resp, err
+	}
+	id, err := randID("pur")
+	if err != nil {
+		return resp, err
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err = e.store.SavePurchase(writeCtx, &store.PurchaseRecord{
 		ID: id, TenantID: tid, SupplierTIN: req.SupplierTIN, SupplierName: req.SupplierName,
 		InvoiceNo: req.InvoiceNo, SupplierInvcNo: req.SupplierInvcNo, PurchaseDate: req.PurchaseDate,
 		TaxableCents: int64(req.TotalTaxable), TaxCents: int64(req.TotalTax), TotalCents: int64(req.TotalAmount),
 		Payload: raw, CreatedAt: e.now().UTC(),
 	})
-	return resp, nil
+	return resp, err
 }
-
 
 func (e *Engine) RecordStockIO(ctx context.Context, tenantID string, req oscu.InsertStockIORequest) (*oscu.BaseResponse, error) {
 	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
 	req.TIN = seller.TIN
 	req.BranchID = seller.BranchID
@@ -1034,25 +1110,36 @@ func (e *Engine) RecordStockIO(ctx context.Context, tenantID string, req oscu.In
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := json.Marshal(req)
-	id, _ := randID("stk")
-	_ = e.store.SaveStockMovement(ctx, &store.StockMovement{
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return resp, err
+	}
+	id, err := randID("stk")
+	if err != nil {
+		return resp, err
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err = e.store.SaveStockMovement(writeCtx, &store.StockMovement{
 		ID: id, TenantID: tid, SARNo: req.SARNo, SARType: req.SARType,
 		OccurredDate: req.OccurredDate, TotalCents: int64(req.TotalAmount),
 		Payload: raw, CreatedAt: e.now().UTC(),
 	})
-	return resp, nil
+	return resp, err
 }
-
 
 func (e *Engine) lastReq(ctx context.Context, tenantID, lastReqDt string) (*oscu.LastReqRequest, error) {
 	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, err
 	}
-	if strings.TrimSpace(lastReqDt) == "" {
-		lastReqDt = "20260101000000"
+	lastReqDt = strings.TrimSpace(lastReqDt)
+	if lastReqDt == "" {
+		lastReqDt = "20000101000000"
+	}
+	if _, err := time.Parse("20060102150405", lastReqDt); err != nil {
+		return nil, invalidRequest(errors.New("last_req_dt must use YYYYMMDDHHMMSS East Africa Time"))
 	}
 	return &oscu.LastReqRequest{TIN: seller.TIN, BranchID: seller.BranchID, LastReqDt: lastReqDt}, nil
 }
@@ -1090,12 +1177,16 @@ func (e *Engine) ListNotices(ctx context.Context, tenantID, lastReqDt string) (*
 }
 
 func (e *Engine) VerifyCustomerPIN(ctx context.Context, tenantID, customerPIN string) (*oscu.CustomerLookupResponse, error) {
-	tid := e.tenantOrDefault(tenantID)
-	seller, err := e.store.GetSeller(ctx, tid)
+	pin, err := money.NormalizeKRAPIN(customerPIN)
 	if err != nil {
-		return nil, ErrSellerNotConfigured
+		return nil, invalidRequest(err)
 	}
-	return e.oscu.SelectCustomer(ctx, &oscu.CustomerLookupRequest{TIN: seller.TIN, BranchID: seller.BranchID, CustomerPIN: customerPIN})
+	tid := e.tenantOrDefault(tenantID)
+	seller, err := e.getSeller(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	return e.oscu.SelectCustomer(ctx, &oscu.CustomerLookupRequest{TIN: seller.TIN, BranchID: seller.BranchID, CustomerPIN: pin})
 }
 
 func (e *Engine) SaveBranchCustomer(ctx context.Context, tenantID string, req oscu.SaveBranchCustomerRequest) (*oscu.BaseResponse, error) {
@@ -1406,19 +1497,20 @@ func extractEvidence(seller *store.SellerConfig, invcNo int64, resp *oscu.SaveSa
 	if cuNo == "" {
 		cuNo = seller.SDCID
 	}
-	if cuNo == "" {
-		cuNo = "KRACU0400000391"
-	}
 	cuInv := fmt.Sprintf("%s / %d", cuNo, invcNo)
 	qrURL := resp.Data.QRCodeURL
 	if qrURL == "" && resp.Data.ReceiptSignature != "" {
 		qrURL = oscu.BuildVerificationURL(env, seller.TIN, seller.BranchID, resp.Data.ReceiptSignature)
 	}
+	receiptNo := resp.Data.ReceiptNumber
+	if receiptNo == 0 {
+		receiptNo = resp.Data.CurrentReceiptNo
+	}
 	ev := store.SCUEvidence{
 		Source:               src,
 		ControlUnitNumber:    cuNo,
 		ControlUnitInvoiceNo: cuInv,
-		ReceiptNumber:        resp.Data.ReceiptNumber,
+		ReceiptNumber:        receiptNo,
 		TotalReceiptNumber:   resp.Data.TotalReceiptNo,
 		InternalData:         resp.Data.InternalData,
 		ReceiptSignature:     resp.Data.ReceiptSignature,
@@ -1427,15 +1519,12 @@ func extractEvidence(seller *store.SellerConfig, invcNo int64, resp *oscu.SaveSa
 		ResultCode:           resp.ResultCode,
 		ResultMessage:        resp.ResultMsg,
 	}
-	complete := strings.TrimSpace(ev.InternalData) != "" &&
-		strings.TrimSpace(ev.ReceiptSignature) != "" &&
-		strings.TrimSpace(ev.SCUDateTime) != "" &&
-		strings.TrimSpace(ev.VerificationURL) != ""
+	complete := (src == oscu.EvidenceProvider || src == oscu.EvidenceLocalFixture || src == oscu.EvidenceSandbox) && completeEvidence(ev)
 	return ev, complete
 }
 
 func randID(prefix string) (string, error) {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}

@@ -7,16 +7,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
-	ErrNotFound      = errors.New("record not found")
-	ErrAlreadyExists = errors.New("record already exists")
+	ErrNotFound         = errors.New("record not found")
+	ErrAlreadyExists    = errors.New("record already exists")
+	ErrCounterExhausted = errors.New("invoice counter exhausted")
 )
+
+// ValidateTenantID validates the identifier shared by the HTTP, fiscal, and storage APIs.
+func ValidateTenantID(tenant string) error {
+	if tenant == "" || len(tenant) > 128 || !utf8.ValidString(tenant) || strings.TrimSpace(tenant) != tenant ||
+		strings.ContainsRune(tenant, '|') || strings.ContainsFunc(tenant, unicode.IsControl) {
+		return errors.New("tenant ID must be 1–128 UTF-8 bytes without separators, control characters, or surrounding whitespace")
+	}
+	return nil
+}
+
+// FiscalDocuments is the set of document operations available during a fiscal transaction.
+type FiscalDocuments interface {
+	SaveDocument(context.Context, *FiscalDocument) error
+	GetDocument(context.Context, string, string) (*FiscalDocument, error)
+	GetDocumentByIdempotencyKey(context.Context, string, string) (*FiscalDocument, error)
+	GetDocumentByTraderInvoiceNo(context.Context, string, string) (*FiscalDocument, error)
+	ListDocuments(context.Context, Filter) ([]*FiscalDocument, error)
+}
+
+// FiscalTransactor serializes fiscal document changes for one tenant across all
+// engines sharing a store. Callbacks must use the supplied document operations
+// and leave external I/O to the caller. A callback may perform one document write
+// as its final operation.
+type FiscalTransactor interface {
+	WithFiscalDocuments(context.Context, string, func(FiscalDocuments) error) error
+}
+
+// SeededInvoiceCounter allocates a number greater than both the persisted
+// counter and the last number reported by the fiscal device.
+type SeededInvoiceCounter interface {
+	NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error)
+}
 
 // AtomicAuditAppender assigns sequence + prevHash and persists an AuditEntry in a single critical section.
 type AtomicAuditAppender interface {
 	AppendAuditAtomic(ctx context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error
+}
+
+// AtomicWebhookAppender records a callback and its audit entry together. A
+// previously recorded event returns ErrAlreadyExists.
+type AtomicWebhookAppender interface {
+	AppendWebhookAtomic(ctx context.Context, webhook *WebhookRecord, entry *AuditEntry, assign func(*AuditEntry) error) error
 }
 
 // Store is the persistence boundary for fiscal sellers, numbered documents, items,
@@ -31,11 +73,7 @@ type Store interface {
 	SaveSeller(ctx context.Context, s *SellerConfig) error
 	GetSeller(ctx context.Context, tenantID string) (*SellerConfig, error)
 
-	SaveDocument(ctx context.Context, d *FiscalDocument) error
-	GetDocument(ctx context.Context, tenantID, id string) (*FiscalDocument, error)
-	GetDocumentByIdempotencyKey(ctx context.Context, tenantID, key string) (*FiscalDocument, error)
-	GetDocumentByTraderInvoiceNo(ctx context.Context, tenantID, trdInvcNo string) (*FiscalDocument, error)
-	ListDocuments(ctx context.Context, f Filter) ([]*FiscalDocument, error)
+	FiscalDocuments
 
 	SaveAttempt(ctx context.Context, a *FiscalAttempt) error
 	ListAttempts(ctx context.Context, tenantID, documentID string) ([]*FiscalAttempt, error)
@@ -123,6 +161,42 @@ func (s *SplitStore) NextInvoiceNumber(ctx context.Context, tenantID, tin, branc
 		return 0, err
 	}
 	return s.Primary.NextInvoiceNumber(ctx, tenantID, tin, branchID, deviceSerial)
+}
+
+func (s *SplitStore) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
+	if err := s.ensurePrimary(); err != nil {
+		return 0, err
+	}
+	return AllocateInvoiceNumber(ctx, s.Primary, tenantID, tin, branchID, deviceSerial, last)
+}
+
+// AllocateInvoiceNumber uses a seeded counter when one is available. Older
+// adapters can continue allocating numbers when their counter is already ahead.
+func AllocateInvoiceNumber(ctx context.Context, st Store, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
+	if counter, ok := st.(SeededInvoiceCounter); ok {
+		return counter.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, last)
+	}
+	number, err := st.NextInvoiceNumber(ctx, tenantID, tin, branchID, deviceSerial)
+	if err == nil && number <= last {
+		return 0, fmt.Errorf("invoice counter must be seeded above device invoice %d", last)
+	}
+	return number, err
+}
+
+// FiscalTransactorFor reports the primary store's transactional capability.
+// Unwrapping split stores keeps the audit backend out of fiscal transactions.
+func FiscalTransactorFor(st Store) (FiscalTransactor, bool) {
+	for {
+		split, ok := st.(*SplitStore)
+		if !ok {
+			tx, ok := st.(FiscalTransactor)
+			return tx, ok
+		}
+		st = split.Primary
+		if st == nil {
+			st = split.Audit
+		}
+	}
 }
 
 func (s *SplitStore) SaveSeller(ctx context.Context, sc *SellerConfig) error {

@@ -3,11 +3,13 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -39,8 +41,9 @@ type ChainVerification struct {
 
 // Logger appends and verifies tamper-evident audit entries.
 type Logger struct {
-	mu    sync.Mutex
-	store store.Store
+	mu        sync.Mutex
+	webhookMu sync.Mutex
+	store     store.Store
 }
 
 // NewLogger creates an audit Logger backed by s.
@@ -53,6 +56,63 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
+	entry, err := newEntry(ev)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.append(ctx, entry); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+// RecordWebhook persists and deduplicates a verified callback and its audit entry.
+// A split store records both in the audit backend so they can commit together.
+func (l *Logger) RecordWebhook(ctx context.Context, record *store.WebhookRecord, ev Event) error {
+	if l == nil || l.store == nil {
+		return errors.New("audit logger is not configured")
+	}
+	st := l.store
+	for {
+		split, ok := st.(*store.SplitStore)
+		if !ok {
+			break
+		}
+		st = split.Audit
+		if st == nil {
+			st = split.Primary
+		}
+	}
+	if st == nil {
+		return errors.New("webhook audit store is not configured")
+	}
+	if atomic, ok := st.(store.AtomicWebhookAppender); ok {
+		entry, err := newEntry(ev)
+		if err != nil {
+			return err
+		}
+		err = atomic.AppendWebhookAtomic(ctx, record, entry, assignHash)
+		if errors.Is(err, store.ErrAlreadyExists) {
+			return nil
+		}
+		return err
+	}
+	l.webhookMu.Lock()
+	defer l.webhookMu.Unlock()
+	if exists, err := st.HasWebhookEvent(ctx, record.Provider, record.EventKey); err != nil || exists {
+		return err
+	}
+	if _, err := l.Record(ctx, ev); err != nil {
+		return err
+	}
+	err := st.SaveWebhookEvent(ctx, record)
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return nil
+	}
+	return err
+}
+
+func newEntry(ev Event) (*store.AuditEntry, error) {
 	outcome := ev.Outcome
 	if outcome == "" {
 		outcome = "ok"
@@ -61,42 +121,57 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if err != nil {
 		return nil, err
 	}
-	entry := &store.AuditEntry{
+	var details map[string]any
+	if len(ev.Details) > 0 {
+		raw, err := json.Marshal(ev.Details)
+		if err != nil {
+			return nil, fmt.Errorf("encode audit details: %w", err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&details); err != nil {
+			return nil, fmt.Errorf("decode audit details: %w", err)
+		}
+	}
+	return &store.AuditEntry{
 		ID:              id,
 		TenantID:        ev.TenantID,
 		Timestamp:       time.Now().UTC(),
-		ActorID:         ev.ActorID,
+		ActorID:         redaction.RedactString(ev.ActorID),
 		Action:          ev.Action,
 		ResourceType:    ev.ResourceType,
 		ResourceID:      ev.ResourceID,
 		Outcome:         outcome,
-		RedactedDetails: redaction.RedactMap(ev.Details),
-	}
+		RedactedDetails: redaction.RedactMap(details),
+		HashVersion:     2,
+	}, nil
+}
+
+func assignHash(e *store.AuditEntry) error {
+	hash, err := hashEntry(e)
+	e.EntryHash = hash
+	return err
+}
+
+func (l *Logger) append(ctx context.Context, entry *store.AuditEntry) error {
 	if atomic, ok := l.store.(store.AtomicAuditAppender); ok {
-		if err := atomic.AppendAuditAtomic(ctx, entry, func(e *store.AuditEntry) error {
-			e.EntryHash = hashEntry(e)
-			return nil
-		}); err != nil {
-			return nil, fmt.Errorf("append audit entry: %w", err)
-		}
-		return entry, nil
+		return atomic.AppendAuditAtomic(ctx, entry, assignHash)
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	last, err := l.store.LastAudit(ctx, ev.TenantID)
+	last, err := l.store.LastAudit(ctx, entry.TenantID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	entry.Sequence, entry.PrevHash = 1, "GENESIS"
 	if last != nil {
 		entry.Sequence, entry.PrevHash = last.Sequence+1, last.EntryHash
 	}
-	entry.EntryHash = hashEntry(entry)
-	if err := l.store.AppendAudit(ctx, entry); err != nil {
-		return nil, err
+	if err := assignHash(entry); err != nil {
+		return err
 	}
-	return entry, nil
+	return l.store.AppendAudit(ctx, entry)
 }
 
 // List returns audit entries matching f.
@@ -121,61 +196,71 @@ func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerifi
 		return res, nil
 	}
 
-	chains := map[string][]*store.AuditEntry{}
-	var order []string
+	type checkpoint struct {
+		sequence int64
+		hash     string
+	}
+	chains := make(map[string]checkpoint)
 	for _, e := range entries {
 		if e == nil {
-			continue
+			res.Valid, res.Reason = false, "missing audit entry"
+			return res, nil
 		}
-		if _, ok := chains[e.TenantID]; !ok {
-			order = append(order, e.TenantID)
+		previous := chains[e.TenantID]
+		if previous.sequence == 0 {
+			previous.hash = "GENESIS"
 		}
-		chains[e.TenantID] = append(chains[e.TenantID], e)
+		expectedHash, err := hashEntry(e)
+		switch {
+		case e.Sequence != previous.sequence+1:
+			res.Reason = fmt.Sprintf("tenant %q sequence gap at %d", e.TenantID, e.Sequence)
+		case e.PrevHash != previous.hash:
+			res.Reason = fmt.Sprintf("tenant %q prev_hash mismatch at %d", e.TenantID, e.Sequence)
+		case err != nil || e.EntryHash != expectedHash:
+			res.Reason = fmt.Sprintf("tenant %q entry_hash mismatch at %d", e.TenantID, e.Sequence)
+		}
+		if res.Reason != "" {
+			res.Valid, res.BrokenAtSequence = false, e.Sequence
+			return res, nil
+		}
+		chains[e.TenantID] = checkpoint{sequence: e.Sequence, hash: e.EntryHash}
+		res.HeadHash = e.EntryHash
 	}
-
-	for _, tid := range order {
-		prevHash := "GENESIS"
-		var expectedSeq int64 = 1
-		for _, e := range chains[tid] {
-			if e.Sequence != expectedSeq {
-				res.Valid = false
-				res.BrokenAtSequence = e.Sequence
-				res.Reason = fmt.Sprintf("tenant %q sequence gap: expected %d, got %d", tid, expectedSeq, e.Sequence)
-				return res, nil
-			}
-			if e.PrevHash != prevHash {
-				res.Valid = false
-				res.BrokenAtSequence = e.Sequence
-				res.Reason = fmt.Sprintf("tenant %q prev_hash mismatch at seq %d", tid, e.Sequence)
-				return res, nil
-			}
-			expectedHash := hashEntry(e)
-			if e.EntryHash != expectedHash {
-				res.Valid = false
-				res.BrokenAtSequence = e.Sequence
-				res.Reason = fmt.Sprintf("tenant %q entry_hash tampered at seq %d", tid, e.Sequence)
-				return res, nil
-			}
-			prevHash = e.EntryHash
-			expectedSeq++
-		}
-		res.HeadHash = prevHash
+	if len(chains) > 1 {
+		res.HeadHash = ""
 	}
 	return res, nil
 }
 
-func hashEntry(e *store.AuditEntry) string {
-	detailsJSON, _ := json.Marshal(e.RedactedDetails)
-	canonical := fmt.Sprintf("%s|%s|%d|%s|%s|%s|%s|%s|%s|%s",
-		e.ID, e.TenantID, e.Sequence, e.Timestamp.UTC().Format(time.RFC3339Nano),
-		e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Outcome, string(detailsJSON)+e.PrevHash,
-	)
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
+func hashEntry(e *store.AuditEntry) (string, error) {
+	var canonical []byte
+	switch e.HashVersion {
+	case 0: // Legacy records retain their original hash format.
+		details, err := json.Marshal(e.RedactedDetails)
+		if err != nil {
+			return "", err
+		}
+		canonical = fmt.Appendf(nil, "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s",
+			e.ID, e.TenantID, e.Sequence, e.Timestamp.UTC().Format(time.RFC3339Nano),
+			e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Outcome, string(details)+e.PrevHash)
+	case 2:
+		normalized := *e
+		normalized.EntryHash = ""
+		normalized.Timestamp = normalized.Timestamp.UTC()
+		var err error
+		canonical, err = json.Marshal(&normalized)
+		if err != nil {
+			return "", err
+		}
+	default:
+		return "", errors.New("unknown audit hash version")
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func randID(prefix string) (string, error) {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}

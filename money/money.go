@@ -8,8 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
+	"math/bits"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,11 +22,14 @@ var (
 	ErrInvalidKenyanPhone = errors.New("invalid Kenyan phone number")
 	// ErrInvalidDecimal indicates a malformed decimal string.
 	ErrInvalidDecimal = errors.New("invalid decimal number")
+	// ErrOverflow indicates that an exact rounded result exceeds the int64 range.
+	ErrOverflow = errors.New("integer monetary amount overflow")
 )
 
 var (
-	reKRAPIN   = regexp.MustCompile(`^[AP]\d{9}[A-Z]$`)
-	rePhone254 = regexp.MustCompile(`^254[71]\d{8}$`)
+	reKRAPIN         = regexp.MustCompile(`^[AP]\d{9}[A-Z]$`)
+	rePhone254       = regexp.MustCompile(`^254[71]\d{8}$`)
+	kraBlockReplacer = strings.NewReplacer("-", "", " ", "")
 )
 
 // Money is an exact decimal amount in minor units (cents: 100 == 1.00 KES).
@@ -34,13 +38,7 @@ type Money int64
 
 // MarshalJSON formats Money as a two-decimal JSON number (e.g. 450.00).
 func (m Money) MarshalJSON() ([]byte, error) {
-	v := int64(m)
-	sign := ""
-	if v < 0 {
-		sign = "-"
-		v = -v
-	}
-	return []byte(fmt.Sprintf("%s%d.%02d", sign, v/100, v%100)), nil
+	return appendFixed(make([]byte, 0, 24), int64(m), 100), nil
 }
 
 // UnmarshalJSON parses a JSON number or quoted decimal string into Money.
@@ -59,33 +57,22 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 
 // String formats Money as "450.00".
 func (m Money) String() string {
-	v := int64(m)
-	sign := ""
-	if v < 0 {
-		sign = "-"
-		v = -v
-	}
-	return fmt.Sprintf("%s%d.%02d", sign, v/100, v%100)
+	var buf [24]byte
+	return string(appendFixed(buf[:0], int64(m), 100))
 }
 
 // Qty is an exact three-decimal quantity in milli-units (1000 == 1.000 unit).
 type Qty int64
 
-// QtyFromInt converts a whole-unit integer quantity into Qty.
-func QtyFromInt(n int64) Qty { return Qty(n * 1000) }
+// QtyFromInt converts a whole-unit quantity to milli-units, saturating overflow.
+func QtyFromInt(n int64) Qty { return Qty(MulDivHalfUp(n, 1000, 1)) }
 
 // QtyFromFloat converts a float quantity into Qty using ROUND_HALF_UP.
 func QtyFromFloat(f float64) Qty { return Qty(math.Round(f * 1000)) }
 
 // MarshalJSON formats Qty as a three-decimal JSON number (e.g. 1.000).
 func (q Qty) MarshalJSON() ([]byte, error) {
-	v := int64(q)
-	sign := ""
-	if v < 0 {
-		sign = "-"
-		v = -v
-	}
-	return []byte(fmt.Sprintf("%s%d.%03d", sign, v/1000, v%1000)), nil
+	return appendFixed(make([]byte, 0, 24), int64(q), 1000), nil
 }
 
 // UnmarshalJSON parses a JSON number or quoted decimal string into Qty.
@@ -104,27 +91,32 @@ func (q *Qty) UnmarshalJSON(data []byte) error {
 
 // String formats Qty as "1.000".
 func (q Qty) String() string {
-	v := int64(q)
-	sign := ""
-	if v < 0 {
-		sign = "-"
-		v = -v
-	}
-	return fmt.Sprintf("%s%d.%03d", sign, v/1000, v%1000)
+	var buf [24]byte
+	return string(appendFixed(buf[:0], int64(q), 1000))
 }
 
 // DisplayCompact formats Qty cleanly for receipts (e.g. "1.00" or "2.500").
 func (q Qty) DisplayCompact() string {
 	v := int64(q)
 	if v%10 == 0 {
-		sign := ""
-		if v < 0 {
-			sign = "-"
-			v = -v
-		}
-		return fmt.Sprintf("%s%d.%02d", sign, v/1000, (v%1000)/10)
+		return Money(v / 10).String()
 	}
 	return q.String()
+}
+
+func appendFixed(dst []byte, amount int64, scale uint64) []byte {
+	if amount < 0 {
+		dst = append(dst, '-')
+	}
+	value := magnitude(amount)
+	dst = strconv.AppendUint(dst, value/scale, 10)
+	dst = append(dst, '.')
+	remainder := value % scale
+	for place := scale / 10; place > 0; place /= 10 {
+		dst = append(dst, '0'+byte(remainder/place))
+		remainder %= place
+	}
+	return dst
 }
 
 func extractJSONNumberText(data []byte) (string, error) {
@@ -146,6 +138,9 @@ func extractJSONNumberText(data []byte) (string, error) {
 // ParseDecimal parses a decimal string (with optional leading '-') into fixed-point
 // integer units at the given number of decimal places using ROUND_HALF_UP.
 func ParseDecimal(text string, places int) (int64, error) {
+	if places < 0 || places > 18 {
+		return 0, fmt.Errorf("%w: precision must be between 0 and 18", ErrInvalidDecimal)
+	}
 	text = strings.TrimSpace(strings.ReplaceAll(text, ",", ""))
 	if text == "" {
 		return 0, fmt.Errorf("%w: empty", ErrInvalidDecimal)
@@ -161,8 +156,11 @@ func ParseDecimal(text string, places int) (int64, error) {
 		return 0, fmt.Errorf("%w: sign only", ErrInvalidDecimal)
 	}
 
-	var whole int64
-	var fraction int64
+	var whole, fraction uint64
+	limit := uint64(math.MaxInt64)
+	if negative {
+		limit++
+	}
 	digitsBefore := 0
 	digitsAfter := 0
 	seenDot := false
@@ -171,7 +169,7 @@ func ParseDecimal(text string, places int) (int64, error) {
 	for _, ch := range text {
 		switch {
 		case ch >= '0' && ch <= '9':
-			d := int64(ch - '0')
+			d := uint64(ch - '0')
 			if seenDot {
 				if digitsAfter < places {
 					fraction = fraction*10 + d
@@ -183,8 +181,8 @@ func ParseDecimal(text string, places int) (int64, error) {
 					digitsAfter++
 				}
 			} else {
-				if whole > (math.MaxInt64-d)/10 {
-					return 0, fmt.Errorf("%w: overflow", ErrInvalidDecimal)
+				if whole > (limit-d)/10 {
+					return 0, fmt.Errorf("%w: %w", ErrInvalidDecimal, ErrOverflow)
 				}
 				whole = whole*10 + d
 				digitsBefore++
@@ -206,21 +204,24 @@ func ParseDecimal(text string, places int) (int64, error) {
 		digitsAfter++
 	}
 
-	scale := int64(1)
+	scale := uint64(1)
 	for i := 0; i < places; i++ {
 		scale *= 10
 	}
-	if whole > (math.MaxInt64-fraction)/scale {
-		return 0, fmt.Errorf("%w: overflow", ErrInvalidDecimal)
+	if whole > (limit-fraction)/scale {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidDecimal, ErrOverflow)
 	}
 	result := whole*scale + fraction
 	if roundUp {
+		if result == limit {
+			return 0, fmt.Errorf("%w: %w", ErrInvalidDecimal, ErrOverflow)
+		}
 		result++
 	}
 	if negative {
-		result = -result
+		return -int64(result), nil
 	}
-	return result, nil
+	return int64(result), nil
 }
 
 // FromMajor converts major currency units (e.g. 522.00) to integer cents (52200).
@@ -233,38 +234,49 @@ func ToMajor(cents int64) float64 {
 	return float64(cents) / 100.0
 }
 
-// MulDivHalfUp computes round_half_up(a * b / denom) safely without int64 overflow.
+// MulDivHalfUp computes round_half_up(a * b / denom), saturating out-of-range
+// results. A zero denominator returns zero. Use MulDivHalfUpChecked to report errors.
 func MulDivHalfUp(a, b, denom int64) int64 {
-	if denom == 0 || a == 0 || b == 0 {
-		return 0
-	}
-	neg := (a < 0) != (b < 0) != (denom < 0)
-	ua := absBig(a)
-	ub := absBig(b)
-	ud := absBig(denom)
-
-	prod := new(big.Int).Mul(ua, ub)
-	quot, rem := new(big.Int).QuoRem(prod, ud, new(big.Int))
-	twoRem := new(big.Int).Lsh(rem, 1)
-	if twoRem.Cmp(ud) >= 0 {
-		quot.Add(quot, big.NewInt(1))
-	}
-	res := quot.Int64()
-	if neg {
-		return -res
-	}
-	return res
+	n, _ := MulDivHalfUpChecked(a, b, denom)
+	return n
 }
 
-func absBig(v int64) *big.Int {
-	if v == math.MinInt64 {
-		b := big.NewInt(math.MinInt64)
-		return b.Abs(b)
+// MulDivHalfUpChecked rounds a signed 128-bit intermediate to an int64.
+func MulDivHalfUpChecked(a, b, denom int64) (int64, error) {
+	if denom == 0 {
+		return 0, errors.New("monetary divisor cannot be zero")
 	}
+	neg := (a < 0) != (b < 0) != (denom < 0)
+	bound := int64(math.MaxInt64)
+	if neg {
+		bound = math.MinInt64
+	}
+	numeratorHigh, numeratorLow := bits.Mul64(magnitude(a), magnitude(b))
+	divisor := magnitude(denom)
+	if numeratorHigh >= divisor {
+		return bound, ErrOverflow
+	}
+	quot, rem := bits.Div64(numeratorHigh, numeratorLow, divisor)
+	if quot > magnitude(bound) {
+		return bound, ErrOverflow
+	}
+	if rem >= (divisor+1)/2 {
+		if quot == magnitude(bound) {
+			return bound, ErrOverflow
+		}
+		quot++
+	}
+	if neg {
+		return -int64(quot), nil
+	}
+	return int64(quot), nil
+}
+
+func magnitude(v int64) uint64 {
 	if v < 0 {
-		v = -v
+		return uint64(-v)
 	}
-	return big.NewInt(v)
+	return uint64(v)
 }
 
 // ApplyBpsHalfUp computes round_half_up(amountCents * bps / 10000).
@@ -278,7 +290,16 @@ func ExtractInclusiveTaxHalfUp(grossCents, rateBps int64) (taxableCents, taxCent
 	if rateBps <= 0 || grossCents == 0 {
 		return grossCents, 0
 	}
-	taxCents = MulDivHalfUp(grossCents, rateBps, 10000+rateBps)
+	hi, lo := bits.Mul64(magnitude(grossCents), uint64(rateBps))
+	divisor := uint64(rateBps) + 10000
+	quot, rem := bits.Div64(hi, lo, divisor)
+	if rem >= (divisor+1)/2 {
+		quot++
+	}
+	taxCents = int64(quot)
+	if grossCents < 0 {
+		taxCents = -taxCents
+	}
 	taxableCents = grossCents - taxCents
 	return taxableCents, taxCents
 }
@@ -290,9 +311,9 @@ func Format(cents int64, currency string) string {
 		cur = "KES"
 	}
 	if cents < 0 {
-		return fmt.Sprintf("-%s %s", cur, FormatAmount(-cents))
+		return "-" + cur + " " + formatMagnitude(magnitude(cents))
 	}
-	return fmt.Sprintf("%s %s", cur, FormatAmount(cents))
+	return cur + " " + formatMagnitude(uint64(cents))
 }
 
 // FormatCompact renders cents without space after currency, e.g. "KES522.00".
@@ -302,26 +323,27 @@ func FormatCompact(cents int64, currency string) string {
 		cur = "KES"
 	}
 	if cents < 0 {
-		return fmt.Sprintf("-%s%s", cur, FormatAmount(-cents))
+		return "-" + cur + formatMagnitude(magnitude(cents))
 	}
-	return fmt.Sprintf("%s%s", cur, FormatAmount(cents))
+	return cur + formatMagnitude(uint64(cents))
 }
 
 // FormatAmount formats integer cents with thousand separators, e.g. "1,522.00".
 func FormatAmount(cents int64) string {
-	sign := ""
 	if cents < 0 {
-		sign = "-"
-		cents = -cents
+		return "-" + formatMagnitude(magnitude(cents))
 	}
+	return formatMagnitude(uint64(cents))
+}
+
+func formatMagnitude(cents uint64) string {
 	whole := cents / 100
 	frac := cents % 100
 	s := fmt.Sprintf("%d", whole)
 	if len(s) <= 3 {
-		return fmt.Sprintf("%s%s.%02d", sign, s, frac)
+		return fmt.Sprintf("%s.%02d", s, frac)
 	}
 	var b strings.Builder
-	b.WriteString(sign)
 	rem := len(s) % 3
 	if rem > 0 {
 		b.WriteString(s[:rem])
@@ -381,9 +403,9 @@ func NormalizeKenyanPhone(raw string) (string, error) {
 }
 
 // EATLocation returns the fixed UTC+3 East Africa Time zone.
-func EATLocation() *time.Location {
-	return time.FixedZone("EAT", 3*60*60)
-}
+func EATLocation() *time.Location { return eastAfricaTime }
+
+var eastAfricaTime = time.FixedZone("EAT", 3*60*60)
 
 // FormatKRADate formats t in EAT as YYYYMMDD.
 func FormatKRADate(t time.Time) string {
@@ -433,5 +455,5 @@ func FormatKRABlocks(raw string) string {
 // StripKRABlocks removes hyphens and whitespace and uppercases a KRA signature/internal data string.
 func StripKRABlocks(raw string) string {
 	s := strings.ToUpper(strings.TrimSpace(raw))
-	return strings.NewReplacer("-", "", " ", "").Replace(s)
+	return kraBlockReplacer.Replace(s)
 }

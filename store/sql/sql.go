@@ -1,14 +1,16 @@
 // Package sql implements store.Store over relational SQL databases
-// (SQLite, PostgreSQL, MySQL/MariaDB, SQL Server, Oracle) with configurable
+// (SQLite, PostgreSQL, and MySQL-compatible databases) with configurable
 // table prefixes for safe shared-database mounting.
 package sql
 
 import (
 	"context"
+	"crypto/sha256"
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -39,6 +41,20 @@ type Store struct {
 	db     *stdsql.DB
 	opts   Options
 	ownsDB bool
+	tx     *stdsql.Tx
+}
+
+type queryer interface {
+	ExecContext(context.Context, string, ...any) (stdsql.Result, error)
+	QueryContext(context.Context, string, ...any) (*stdsql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *stdsql.Row
+}
+
+func (s *Store) queries() queryer {
+	if s.tx != nil {
+		return s.tx
+	}
+	return s.db
 }
 
 var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -54,10 +70,6 @@ func normalizeOptions(opts Options) (Options, error) {
 		opts.Dialect = DialectMySQL
 	case "sqlite", "sqlite3":
 		opts.Dialect = DialectSQLite
-	case "sqlserver", "mssql":
-		opts.Dialect = DialectSQLServer
-	case "oracle":
-		opts.Dialect = DialectOracle
 	default:
 		return opts, fmt.Errorf("unsupported SQL dialect %q", opts.Dialect)
 	}
@@ -67,7 +79,11 @@ func normalizeOptions(opts Options) (Options, error) {
 	if !safeIdent.MatchString(opts.TablePrefix) {
 		return opts, fmt.Errorf("invalid table prefix %q", opts.TablePrefix)
 	}
-	if opts.SchemaName != "" && !safeIdent.MatchString(opts.SchemaName) {
+	// Leave room for suffixes within PostgreSQL's 63-byte identifier limit.
+	if len(opts.TablePrefix) > 40 {
+		return opts, errors.New("SQL table prefix cannot exceed 40 characters")
+	}
+	if opts.SchemaName != "" && (!safeIdent.MatchString(opts.SchemaName) || len(opts.SchemaName) > 63) {
 		return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
 	}
 	return opts, nil
@@ -75,6 +91,13 @@ func normalizeOptions(opts Options) (Options, error) {
 
 // Open opens a dedicated SQL database connection for the configured dialect and DSN.
 func Open(dsn string, opts Options) (*Store, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return OpenContext(ctx, dsn, opts)
+}
+
+// OpenContext opens and pings a dedicated database using ctx.
+func OpenContext(ctx context.Context, dsn string, opts Options) (*Store, error) {
 	norm, err := normalizeOptions(opts)
 	if err != nil {
 		return nil, err
@@ -91,10 +114,10 @@ func Open(dsn string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	if norm.Dialect == DialectSQLite {
-		// Prevent SQLITE_BUSY under concurrent -race operations.
+		// Keep in-memory databases on one connection and serialize local writers.
 		db.SetMaxOpenConns(1)
 	}
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping %s: %w", norm.Dialect, err)
 	}
@@ -134,10 +157,6 @@ func (s *Store) ph(idx int) string {
 	switch s.opts.Dialect {
 	case DialectPostgres:
 		return fmt.Sprintf("$%d", idx)
-	case DialectSQLServer:
-		return fmt.Sprintf("@p%d", idx)
-	case DialectOracle:
-		return fmt.Sprintf(":%d", idx)
 	default:
 		return "?"
 	}
@@ -260,40 +279,185 @@ func (s *Store) Migrate(ctx context.Context) error {
 		)`, s.tbl("audit_log")),
 	}
 	for _, stmt := range stmts {
+		if s.opts.Dialect == DialectMySQL {
+			stmt = strings.ReplaceAll(stmt, "payload TEXT", "payload LONGTEXT")
+			stmt += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+		}
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	if s.opts.Dialect == DialectMySQL {
+		if err := s.migrateMySQL(ctx); err != nil {
+			return fmt.Errorf("migrate MySQL: %w", err)
+		}
+	}
+	for _, idx := range []struct{ table, suffix, columns string }{
+		{"documents", "doc_idempotency", "tenant_id, idempotency_key"},
+		{"documents", "doc_trader_number", "tenant_id, trader_invoice_no"},
+		{"documents", "doc_type_status", "tenant_id, document_type, status"},
+		{"attempts", "doc_attempts", "tenant_id, document_id, attempt_number"},
+	} {
+		if err := s.createIndex(ctx, idx.table, idx.suffix, idx.columns); err != nil {
+			return fmt.Errorf("migrate index %s: %w", idx.suffix, err)
 		}
 	}
 	return nil
 }
 
+func (s *Store) migrateMySQL(ctx context.Context) error {
+	for _, table := range s.TableNames() {
+		var engine, collation string
+		if err := s.db.QueryRowContext(ctx, `SELECT engine, table_collation FROM information_schema.tables
+			WHERE table_schema = DATABASE() AND table_name = ?`, table).Scan(&engine, &collation); err != nil {
+			return err
+		}
+		if engine != "InnoDB" || collation != "utf8mb4_bin" {
+			if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+table+" ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
+				return err
+			}
+		}
+		var narrowPayload int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'payload'
+			AND data_type <> 'longtext'`, table).Scan(&narrowPayload); err != nil {
+			return err
+		}
+		if narrowPayload > 0 {
+			if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+table+" MODIFY payload LONGTEXT NOT NULL"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) createIndex(ctx context.Context, table, suffix, columns string) error {
+	name := s.opts.TablePrefix + suffix
+	q := "CREATE INDEX "
+	if s.opts.Dialect == DialectMySQL {
+		exists, err := s.mysqlIndexExists(ctx, table, name)
+		if err != nil || exists {
+			return err
+		}
+	} else {
+		q += "IF NOT EXISTS "
+	}
+	_, err := s.db.ExecContext(ctx, q+name+" ON "+s.tbl(table)+" ("+columns+")")
+	if err != nil && s.opts.Dialect == DialectMySQL {
+		if exists, _ := s.mysqlIndexExists(ctx, table, name); exists {
+			return nil
+		}
+	}
+	return err
+}
+
+func (s *Store) mysqlIndexExists(ctx context.Context, table, name string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics
+		WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`, s.tbl(table), name).Scan(&count)
+	return count > 0, err
+}
+
 func (s *Store) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
+	return s.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, 0)
+}
+
+func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
 	key := tenantID + "|" + tin + "|" + branchID + "|" + deviceSerial
-	tx, err := s.db.BeginTx(ctx, nil)
+	var current int64
+	err := s.withLock(ctx, key, func(tx *stdsql.Tx) error {
+		table := s.tbl("invoice_counters")
+		q := s.rebind("SELECT last_no FROM " + table + " WHERE counter_key = ?")
+		if err := tx.QueryRowContext(ctx, q, key).Scan(&current); err != nil {
+			return err
+		}
+		current = max(current, last)
+		if current == math.MaxInt64 {
+			return store.ErrCounterExhausted
+		}
+		current++
+		q = s.rebind("UPDATE " + table + " SET last_no = ? WHERE counter_key = ?")
+		_, err := tx.ExecContext(ctx, q, current, key)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var current int64
-	err = tx.QueryRowContext(ctx, s.rebind(fmt.Sprintf(`SELECT last_no FROM %s WHERE counter_key = ?`, s.tbl("invoice_counters"))), key).Scan(&current)
-	if errors.Is(err, stdsql.ErrNoRows) {
-		current = 1
-		if _, err := tx.ExecContext(ctx, s.rebind(fmt.Sprintf(`INSERT INTO %s (counter_key, last_no) VALUES (?, ?)`, s.tbl("invoice_counters"))), key, current); err != nil {
-			return 0, err
-		}
-	} else if err != nil {
-		return 0, err
-	} else {
-		current++
-		if _, err := tx.ExecContext(ctx, s.rebind(fmt.Sprintf(`UPDATE %s SET last_no = ? WHERE counter_key = ?`, s.tbl("invoice_counters"))), current, key); err != nil {
-			return 0, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
 	return current, nil
+}
+
+func (s *Store) WithFiscalDocuments(ctx context.Context, tenantID string, fn func(store.FiscalDocuments) error) error {
+	key := fmt.Sprintf("fiscal:%x", sha256.Sum256([]byte(tenantID)))
+	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
+		scoped := *s
+		scoped.tx = tx
+		return fn(&scoped)
+	})
+}
+
+// Take a database write lock before reading. PostgreSQL and MySQL lock the
+// matching counter row. SQLite serializes writers to the same database file.
+func (s *Store) withLock(ctx context.Context, key string, fn func(*stdsql.Tx) error) error {
+	if s.opts.Dialect == DialectSQLite && s.ownsDB {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
+			return err
+		}
+		return s.lockTransaction(ctx, conn, key, fn)
+	}
+	return s.lockTransaction(ctx, s.db, key, fn)
+}
+
+type transactionStarter interface {
+	BeginTx(context.Context, *stdsql.TxOptions) (*stdsql.Tx, error)
+}
+
+func (s *Store) lockTransaction(ctx context.Context, db transactionStarter, key string, fn func(*stdsql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	q := "INSERT INTO " + s.tbl("invoice_counters") + " (counter_key, last_no) VALUES (?, 0)"
+	if s.opts.Dialect == DialectMySQL {
+		q += " ON DUPLICATE KEY UPDATE last_no = last_no"
+	} else {
+		q += " ON CONFLICT (counter_key) DO UPDATE SET counter_key = excluded.counter_key"
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(q), key); err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) upsert(ctx context.Context, table string, keys, columns []string, values ...any) error {
+	names := append(append([]string(nil), keys...), columns...)
+	q := "INSERT INTO " + s.tbl(table) + " (" + strings.Join(names, ", ") + ") VALUES (" +
+		strings.TrimSuffix(strings.Repeat("?, ", len(values)), ", ") + ")"
+	var updates []string
+	if s.opts.Dialect == DialectMySQL {
+		q += " ON DUPLICATE KEY UPDATE "
+		values = append(values, values[len(keys):]...)
+		for _, name := range columns {
+			updates = append(updates, name+" = ?")
+		}
+	} else {
+		q += " ON CONFLICT (" + strings.Join(keys, ", ") + ") DO UPDATE SET "
+		for _, name := range columns {
+			updates = append(updates, name+" = excluded."+name)
+		}
+	}
+	_, err := s.queries().ExecContext(ctx, s.rebind(q+strings.Join(updates, ", ")), values...)
+	return err
 }
 
 func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
@@ -302,13 +466,8 @@ func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
 		return err
 	}
 	now := sc.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	del := fmt.Sprintf(`DELETE FROM %s WHERE tenant_id = ?`, s.tbl("sellers"))
-	if _, err := s.db.ExecContext(ctx, s.rebind(del), sc.TenantID); err != nil {
-		return err
-	}
-	ins := fmt.Sprintf(`INSERT INTO %s (tenant_id, tin, branch_id, device_serial, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, s.tbl("sellers"))
-	_, err = s.db.ExecContext(ctx, s.rebind(ins), sc.TenantID, sc.TIN, sc.BranchID, sc.DeviceSerial, string(raw), now)
-	return err
+	return s.upsert(ctx, "sellers", []string{"tenant_id"}, []string{"tin", "branch_id", "device_serial", "payload", "updated_at"},
+		sc.TenantID, sc.TIN, sc.BranchID, sc.DeviceSerial, string(raw), now)
 }
 
 func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerConfig, error) {
@@ -333,41 +492,12 @@ func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	del := fmt.Sprintf(`DELETE FROM %s WHERE tenant_id = ? AND id = ?`, s.tbl("documents"))
-	if _, err := tx.ExecContext(ctx, s.rebind(del), d.TenantID, d.ID); err != nil {
-		return err
-	}
-	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, idempotency_key, trader_invoice_no, document_type, status, invoice_number, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tbl("documents"))
-	if _, err := tx.ExecContext(ctx, s.rebind(ins),
-		d.ID, d.TenantID, d.IdempotencyKey, d.TraderInvoiceNumber,
+	return s.upsert(ctx, "documents", []string{"tenant_id", "id"},
+		[]string{"idempotency_key", "trader_invoice_no", "document_type", "status", "invoice_number", "payload", "created_at"},
+		d.TenantID, d.ID, d.IdempotencyKey, d.TraderInvoiceNumber,
 		string(d.DocumentType), string(d.Status), d.InvoiceNumber,
 		string(raw), d.CreatedAt.UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Store) scanDocRow(q string, args ...any) (*store.FiscalDocument, error) {
-	var raw string
-	err := s.db.QueryRow(s.rebind(q), args...).Scan(&raw)
-	if errors.Is(err, stdsql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	var out store.FiscalDocument
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	)
 }
 
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.FiscalDocument, error) {
@@ -384,7 +514,7 @@ func (s *Store) GetDocumentByTraderInvoiceNo(ctx context.Context, tenantID, trdI
 
 func (s *Store) scanDocRowCtx(ctx context.Context, q string, args ...any) (*store.FiscalDocument, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, s.rebind(q), args...).Scan(&raw)
+	err := s.queries().QueryRowContext(ctx, s.rebind(q), args...).Scan(&raw)
 	if errors.Is(err, stdsql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -417,8 +547,14 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Fis
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY created_at DESC"
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	q += " ORDER BY REPLACE(created_at, 'Z', '') DESC, id ASC"
+	offset := max(f.Offset, 0)
+	if f.Limit > 0 && f.From == nil && f.To == nil && f.OriginalDocumentID == "" {
+		q += " LIMIT ? OFFSET ?"
+		args = append(args, f.Limit, offset)
+		offset = 0
+	}
+	rows, err := s.queries().QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -434,10 +570,17 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Fis
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			return nil, err
 		}
+		if f.OriginalDocumentID != "" && d.OriginalDocumentID != f.OriginalDocumentID {
+			continue
+		}
 		if f.From != nil && d.CreatedAt.Before(*f.From) {
 			continue
 		}
 		if f.To != nil && d.CreatedAt.After(*f.To) {
+			continue
+		}
+		if offset > 0 {
+			offset--
 			continue
 		}
 		out = append(out, &d)
@@ -485,13 +628,8 @@ func (s *Store) SaveItem(ctx context.Context, item *store.CatalogItem) error {
 	if err != nil {
 		return err
 	}
-	del := fmt.Sprintf(`DELETE FROM %s WHERE tenant_id = ? AND item_code = ?`, s.tbl("items"))
-	if _, err := s.db.ExecContext(ctx, s.rebind(del), item.TenantID, item.ItemCode); err != nil {
-		return err
-	}
-	ins := fmt.Sprintf(`INSERT INTO %s (tenant_id, item_code, payload, updated_at) VALUES (?, ?, ?, ?)`, s.tbl("items"))
-	_, err = s.db.ExecContext(ctx, s.rebind(ins), item.TenantID, item.ItemCode, string(raw), item.UpdatedAt.UTC().Format(time.RFC3339Nano))
-	return err
+	return s.upsert(ctx, "items", []string{"tenant_id", "item_code"}, []string{"payload", "updated_at"},
+		item.TenantID, item.ItemCode, string(raw), item.UpdatedAt.UTC().Format(time.RFC3339Nano))
 }
 
 func (s *Store) GetItem(ctx context.Context, tenantID, itemCode string) (*store.CatalogItem, error) {
@@ -638,9 +776,11 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) er
 	ins := fmt.Sprintf(`INSERT INTO %s (provider, event_key, tenant_id, received_at) VALUES (?, ?, ?, ?)`, s.tbl("webhooks"))
 	_, err := s.db.ExecContext(ctx, s.rebind(ins), w.Provider, w.EventKey, w.TenantID, w.ReceivedAt.UTC().Format(time.RFC3339Nano))
 	if err != nil {
-		return store.ErrAlreadyExists
+		if exists, _ := s.HasWebhookEvent(ctx, w.Provider, w.EventKey); exists {
+			return store.ErrAlreadyExists
+		}
 	}
-	return nil
+	return err
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
@@ -654,15 +794,36 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	key := fmt.Sprintf("audit:%x", sha256.Sum256([]byte(entry.TenantID)))
+	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
+		return s.appendAudit(ctx, tx, entry, assign)
+	})
+}
 
+func (s *Store) AppendWebhookAtomic(ctx context.Context, w *store.WebhookRecord, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
+	key := fmt.Sprintf("audit:%x", sha256.Sum256([]byte(entry.TenantID)))
+	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
+		var existing int
+		q := s.rebind("SELECT 1 FROM " + s.tbl("webhooks") + " WHERE provider = ? AND event_key = ?")
+		err := tx.QueryRowContext(ctx, q, w.Provider, w.EventKey).Scan(&existing)
+		if err == nil {
+			return store.ErrAlreadyExists
+		}
+		if !errors.Is(err, stdsql.ErrNoRows) {
+			return err
+		}
+		q = s.rebind("INSERT INTO " + s.tbl("webhooks") + " (provider, event_key, tenant_id, received_at) VALUES (?, ?, ?, ?)")
+		if _, err := tx.ExecContext(ctx, q, w.Provider, w.EventKey, w.TenantID, w.ReceivedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		return s.appendAudit(ctx, tx, entry, assign)
+	})
+}
+
+func (s *Store) appendAudit(ctx context.Context, tx *stdsql.Tx, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
 	var rawLast string
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1`, s.tbl("audit_log"))
-	err = tx.QueryRowContext(ctx, s.rebind(q), entry.TenantID).Scan(&rawLast)
+	err := tx.QueryRowContext(ctx, s.rebind(q), entry.TenantID).Scan(&rawLast)
 	entry.Sequence, entry.PrevHash = 1, "GENESIS"
 	if err == nil {
 		var last store.AuditEntry
@@ -682,10 +843,8 @@ func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, 
 		return err
 	}
 	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, seq, entry_hash, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`, s.tbl("audit_log"))
-	if _, err := tx.ExecContext(ctx, s.rebind(ins), entry.ID, entry.TenantID, entry.Sequence, entry.EntryHash, string(raw), entry.Timestamp.UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.ExecContext(ctx, s.rebind(ins), entry.ID, entry.TenantID, entry.Sequence, entry.EntryHash, string(raw), entry.Timestamp.UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {

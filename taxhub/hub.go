@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ type Config struct {
 	SchemaName     string
 	AuditDBDialect sqlstore.Dialect
 	AuditDBDSN     string
-	AutoMigrate    bool
+	AutoMigrate    bool // Create or upgrade managed tables during startup.
 
 	Environment          oscu.Environment
 	ServerURL            string
@@ -46,9 +47,9 @@ type Config struct {
 	Hooks    engine.Hooks
 	Webhooks engine.WebhookConfig
 
-	APIAuthToken                string
+	APIAuthToken                  string
 	AllowUnauthenticatedMutations bool
-	DefaultTenant               string
+	DefaultTenant                 string
 }
 
 // TaxHub holds the wired components of Kenya Tax Compliance.
@@ -63,11 +64,31 @@ type TaxHub struct {
 
 // New constructs and migrates a TaxHub according to cfg.
 func New(ctx context.Context, cfg Config) (*TaxHub, error) {
+	cfg.DefaultTenant = strings.TrimSpace(cfg.DefaultTenant)
 	if cfg.DefaultTenant == "" {
 		cfg.DefaultTenant = "default"
 	}
+	if err := store.ValidateTenantID(cfg.DefaultTenant); err != nil {
+		return nil, err
+	}
 	if cfg.Environment == "" {
 		cfg.Environment = oscu.EnvLocal
+		if cfg.OSCUTransport != nil {
+			cfg.Environment = cfg.OSCUTransport.Environment()
+		}
+	}
+	switch cfg.Environment {
+	case oscu.EnvDisabled, oscu.EnvLocal, oscu.EnvSandbox, oscu.EnvProduction:
+	default:
+		return nil, errors.New("unknown OSCU environment")
+	}
+	if cfg.OSCUTransport != nil && cfg.OSCUTransport.Environment() != cfg.Environment {
+		return nil, errors.New("custom OSCU transport environment must match the hub environment")
+	}
+	if cfg.Environment == oscu.EnvProduction && cfg.SharedSQLDB == nil {
+		if strings.TrimSpace(cfg.DSN) == "" || sqliteMemory(cfg.Dialect, cfg.DSN) {
+			return nil, errors.New("production requires a persistent SQL store")
+		}
 	}
 	if cfg.Policy == nil {
 		cfg.Policy = tax.DefaultPolicy()
@@ -81,7 +102,7 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 			Dialect: cfg.Dialect, TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 		})
 	case strings.TrimSpace(cfg.DSN) != "":
-		primary, err = sqlstore.Open(cfg.DSN, sqlstore.Options{
+		primary, err = sqlstore.OpenContext(ctx, cfg.DSN, sqlstore.Options{
 			Dialect: cfg.Dialect, TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 		})
 	default:
@@ -97,7 +118,7 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 		if audDialect == "" {
 			audDialect = cfg.Dialect
 		}
-		audStore, err := sqlstore.Open(cfg.AuditDBDSN, sqlstore.Options{
+		audStore, err := sqlstore.OpenContext(ctx, cfg.AuditDBDSN, sqlstore.Options{
 			Dialect: audDialect, TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 		})
 		if err != nil {
@@ -107,7 +128,7 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 		st = &store.SplitStore{Primary: primary, Audit: audStore}
 	}
 
-	if cfg.AutoMigrate || strings.TrimSpace(cfg.DSN) != "" || cfg.SharedSQLDB != nil {
+	if cfg.AutoMigrate {
 		if err := st.Migrate(ctx); err != nil {
 			_ = st.Close()
 			return nil, err
@@ -120,7 +141,7 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 	} else if cfg.Environment == oscu.EnvLocal {
 		transport = oscu.NewSimulator()
 	} else {
-		transport = oscu.NewHTTPClient(oscu.ClientConfig{
+		httpTransport := oscu.NewHTTPClient(oscu.ClientConfig{
 			Environment:          cfg.Environment,
 			BaseURL:              cfg.ServerURL,
 			TIN:                  cfg.TIN,
@@ -132,6 +153,11 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 			RecoveryQueryEnabled: cfg.RecoveryQueryEnabled,
 			HTTPTransport:        cfg.HTTPTransport,
 		})
+		if err := httpTransport.ConfigError(); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		transport = httpTransport
 	}
 
 	aud := audit.NewLogger(st)
@@ -157,6 +183,17 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 		Policy: cfg.Policy,
 		Engine: eng,
 	}, nil
+}
+
+func sqliteMemory(dialect sqlstore.Dialect, dsn string) bool {
+	switch strings.ToLower(strings.TrimSpace(string(dialect))) {
+	case "", "sqlite", "sqlite3":
+		name, query, _ := strings.Cut(strings.TrimSpace(dsn), "?")
+		values, _ := url.ParseQuery(query)
+		return name == ":memory:" || name == "file::memory:" || values.Get("mode") == "memory"
+	default:
+		return false
+	}
 }
 
 // NewMemoryHub creates a zero-config in-memory TaxHub with local OSCU simulator

@@ -1,9 +1,9 @@
 // Package kenyatax is the single-import public API for Kenya Tax Compliance.
 //
-// Import this package once to calculate any Kenyan tax (VAT A–E, WHT, WHVAT,
-// TOT, MRI, Excise Duty, Tourism Levy, SEPT, PAYE/NSSF/SHIF/Housing, Import Duties),
-// look up KRA VAT schedules (Exempt vs Zero-Rated vs 16%), submit eTIMS OSCU v2.0
-// transactions, and generate print-ready KRA receipts (PDF, HTML, Thermal, ESC/POS, QR):
+// Use it to calculate invoice totals, submit eTIMS OSCU transactions, or render
+// receipts as PDF, HTML, thermal text, and ESC/POS. NewMemoryClient runs the
+// local simulator. Production clients use registered devices and a durable
+// SQL store. The repository's tax guide explains the bundled statutory presets.
 //
 //	import ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
 //
@@ -82,40 +82,40 @@ type (
 	TaxSuggestion      = tax.TaxSuggestion
 	ResultCodeInfo     = tax.ResultCodeInfo
 
-	Environment         = oscu.Environment
-	EvidenceSource      = oscu.EvidenceSource
-	OSCUTransport       = oscu.Transport
-	OSCURejectionError  = oscu.RejectionError
-	InitOsdcRequest     = oscu.InitOsdcRequest
-	InitOsdcResponse    = oscu.InitOsdcResponse
-	SaveItemRequest     = oscu.SaveItemRequest
-	SaveSaleRequest     = oscu.SaveSaleRequest
-	SaveSaleResponse    = oscu.SaveSaleResponse
-	InsertPurchaseReq   = oscu.InsertPurchaseRequest
-	InsertStockIOReq    = oscu.InsertStockIORequest
-	SaveStockMasterReq          = oscu.SaveStockMasterRequest
-	CodeListResponse            = oscu.CodeListResponse
-	ItemClassListResponse       = oscu.ItemClassListResponse
-	BranchListResponse          = oscu.BranchListResponse
-	NoticeListResponse          = oscu.NoticeListResponse
-	CustomerLookupResponse      = oscu.CustomerLookupResponse
-	SaveBranchCustomerRequest   = oscu.SaveBranchCustomerRequest
-	SaveBranchUserRequest       = oscu.SaveBranchUserRequest
-	SaveBranchInsuranceRequest  = oscu.SaveBranchInsuranceRequest
-	ItemListResponse            = oscu.ItemListResponse
-	SaveItemCompositionRequest  = oscu.SaveItemCompositionRequest
-	ImportItemListResponse      = oscu.ImportItemListResponse
-	UpdateImportItemRequest     = oscu.UpdateImportItemRequest
-	SalesListResponse           = oscu.SalesListResponse
-	QuerySaleResponse           = oscu.QuerySaleResponse
-	PurchaseSalesListResponse   = oscu.PurchaseSalesListResponse
-	StockMoveListResponse       = oscu.StockMoveListResponse
+	Environment                = oscu.Environment
+	EvidenceSource             = oscu.EvidenceSource
+	OSCUTransport              = oscu.Transport
+	OSCURejectionError         = oscu.RejectionError
+	InitOsdcRequest            = oscu.InitOsdcRequest
+	InitOsdcResponse           = oscu.InitOsdcResponse
+	SaveItemRequest            = oscu.SaveItemRequest
+	SaveSaleRequest            = oscu.SaveSaleRequest
+	SaveSaleResponse           = oscu.SaveSaleResponse
+	InsertPurchaseReq          = oscu.InsertPurchaseRequest
+	InsertStockIOReq           = oscu.InsertStockIORequest
+	SaveStockMasterReq         = oscu.SaveStockMasterRequest
+	CodeListResponse           = oscu.CodeListResponse
+	ItemClassListResponse      = oscu.ItemClassListResponse
+	BranchListResponse         = oscu.BranchListResponse
+	NoticeListResponse         = oscu.NoticeListResponse
+	CustomerLookupResponse     = oscu.CustomerLookupResponse
+	SaveBranchCustomerRequest  = oscu.SaveBranchCustomerRequest
+	SaveBranchUserRequest      = oscu.SaveBranchUserRequest
+	SaveBranchInsuranceRequest = oscu.SaveBranchInsuranceRequest
+	ItemListResponse           = oscu.ItemListResponse
+	SaveItemCompositionRequest = oscu.SaveItemCompositionRequest
+	ImportItemListResponse     = oscu.ImportItemListResponse
+	UpdateImportItemRequest    = oscu.UpdateImportItemRequest
+	SalesListResponse          = oscu.SalesListResponse
+	QuerySaleResponse          = oscu.QuerySaleResponse
+	PurchaseSalesListResponse  = oscu.PurchaseSalesListResponse
+	StockMoveListResponse      = oscu.StockMoveListResponse
 
-	ReceiptData     = receipt.ReceiptData
-	ReceiptLine     = receipt.ReceiptLine
-	PartyInfo       = receipt.PartyInfo
-	SCUInfo         = receipt.SCUInfo
-	DocumentKind    = receipt.DocumentKind
+	ReceiptData  = receipt.ReceiptData
+	ReceiptLine  = receipt.ReceiptLine
+	PartyInfo    = receipt.PartyInfo
+	SCUInfo      = receipt.SCUInfo
+	DocumentKind = receipt.DocumentKind
 
 	SellerConfig      = store.SellerConfig
 	FiscalDocument    = store.FiscalDocument
@@ -148,6 +148,12 @@ var (
 	ErrNotRetryable         = engine.ErrNotRetryable
 	ErrOriginalNotAccepted  = engine.ErrOriginalNotAccepted
 	ErrCreditExceedsBalance = engine.ErrCreditExceedsBalance
+	ErrIdempotencyConflict  = engine.ErrIdempotencyConflict
+	ErrDuplicateInvoice     = engine.ErrDuplicateInvoice
+	ErrSubmissionPending    = engine.ErrSubmissionPending
+	ErrSubmissionRejected   = engine.ErrSubmissionRejected
+	ErrNotReconcilable      = engine.ErrNotReconcilable
+	ErrDeviceNotInitialized = engine.ErrDeviceNotInitialized
 	ErrInvalidWebhookSig    = engine.ErrInvalidWebhookSig
 	ErrNotFound             = store.ErrNotFound
 )
@@ -157,7 +163,7 @@ const (
 	TaxStandard  = tax.TaxStandard  // Code B: Standard 16% VAT
 	TaxZeroRated = tax.TaxZeroRated // Code C: Zero-Rated (0%, input VAT claimable)
 	TaxNonVAT    = tax.TaxNonVAT    // Code D: Non-VAT (0%, out of scope)
-	TaxReduced   = tax.TaxReduced   // Code E: Reduced 8% VAT
+	TaxReduced   = tax.TaxReduced   // Code E: Historical 8% VAT
 
 	PriceExclusive = tax.PriceExclusive
 	PriceInclusive = tax.PriceInclusive
@@ -178,15 +184,15 @@ const (
 // Stateless Pure Helpers (safe to call concurrently with zero setup)
 // ---------------------------------------------------------------------------
 
-func FromMajor(major float64) int64                    { return money.FromMajor(major) }
-func ToMajor(cents int64) float64                      { return money.ToMajor(cents) }
-func Format(cents int64, currency string) string       { return money.Format(cents, currency) }
-func FormatCompact(cents int64, cur string) string     { return money.FormatCompact(cents, cur) }
-func ValidateKRAPIN(pin string) error                  { return money.ValidateKRAPIN(pin) }
-func NormalizeKRAPIN(pin string) (string, error)       { return money.NormalizeKRAPIN(pin) }
-func NormalizePhone(raw string) (string, error)        { return money.NormalizeKenyanPhone(raw) }
-func NormalizeTaxType(raw string) (TaxType, error)     { return tax.NormalizeTaxType(raw) }
-func DefaultPolicy() *Policy                           { return tax.DefaultPolicy() }
+func FromMajor(major float64) int64                { return money.FromMajor(major) }
+func ToMajor(cents int64) float64                  { return money.ToMajor(cents) }
+func Format(cents int64, currency string) string   { return money.Format(cents, currency) }
+func FormatCompact(cents int64, cur string) string { return money.FormatCompact(cents, cur) }
+func ValidateKRAPIN(pin string) error              { return money.ValidateKRAPIN(pin) }
+func NormalizeKRAPIN(pin string) (string, error)   { return money.NormalizeKRAPIN(pin) }
+func NormalizePhone(raw string) (string, error)    { return money.NormalizeKenyanPhone(raw) }
+func NormalizeTaxType(raw string) (TaxType, error) { return tax.NormalizeTaxType(raw) }
+func DefaultPolicy() *Policy                       { return tax.DefaultPolicy() }
 func CalculatePrice(in PriceInput) (*LineCalculation, error) {
 	return tax.CalculatePrice(in)
 }
@@ -223,13 +229,13 @@ func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
 func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalc, error) {
 	return tax.CalculateImportDuties(in)
 }
-func SuggestTax(query string) []TaxSuggestion          { return tax.SuggestTax(query) }
-func AllTaxGuides() []TaxGuideEntry                    { return tax.AllTaxGuides() }
-func GetTaxGuide(code string) (*TaxGuideEntry, error)  { return tax.GetTaxGuide(code) }
-func VATScheduleItems(tt TaxType) []ScheduleItem       { return tax.VATScheduleItems(tt) }
-func LookupResultCode(code string) ResultCodeInfo      { return tax.LookupResultCode(code) }
-func RenderPDF(d ReceiptData) ([]byte, error)          { return receipt.RenderPDF(d) }
-func RenderHTML(d ReceiptData) (string, error)         { return receipt.RenderHTML(d) }
+func SuggestTax(query string) []TaxSuggestion         { return tax.SuggestTax(query) }
+func AllTaxGuides() []TaxGuideEntry                   { return tax.AllTaxGuides() }
+func GetTaxGuide(code string) (*TaxGuideEntry, error) { return tax.GetTaxGuide(code) }
+func VATScheduleItems(tt TaxType) []ScheduleItem      { return tax.VATScheduleItems(tt) }
+func LookupResultCode(code string) ResultCodeInfo     { return tax.LookupResultCode(code) }
+func RenderPDF(d ReceiptData) ([]byte, error)         { return receipt.RenderPDF(d) }
+func RenderHTML(d ReceiptData) (string, error)        { return receipt.RenderHTML(d) }
 func RenderThermal(d ReceiptData, cols int) (string, error) {
 	return receipt.RenderThermalText(d, cols)
 }
@@ -272,7 +278,7 @@ func NewMemoryClient() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _ = hub.Engine.ConfigureSeller(context.Background(), SellerConfig{
+	_, err = hub.Engine.ConfigureSeller(context.Background(), SellerConfig{
 		LegalName:    "DEMO KENYA MERCHANT LTD",
 		TradingName:  "DEMO MERCHANT",
 		TIN:          "P052296195S",
@@ -283,6 +289,10 @@ func NewMemoryClient() (*Client, error) {
 		PostalCode:   "00100",
 		Country:      "Kenya",
 	})
+	if err != nil {
+		_ = hub.Close()
+		return nil, err
+	}
 	return &Client{Hub: hub}, nil
 }
 
@@ -320,18 +330,19 @@ func (c *Client) Readiness(ctx context.Context, tenantID string) (*ReadinessRepo
 
 // QuickInvoiceRequest is the simplest way to issue a KRA fiscal invoice from a price + tax type.
 type QuickInvoiceRequest struct {
-	TenantID      string
-	ItemCode      string
-	Description   string
-	PriceCents    int64
-	Quantity      int64
-	TaxType       TaxType
-	PriceMode     PriceMode
-	PaymentMethod string
-	Paid          bool
-	BuyerName     string
-	BuyerPIN      string
-	PONumber      string
+	TenantID       string
+	IdempotencyKey string
+	ItemCode       string
+	Description    string
+	PriceCents     int64
+	Quantity       int64
+	TaxType        TaxType
+	PriceMode      PriceMode
+	PaymentMethod  string
+	Paid           bool
+	BuyerName      string
+	BuyerPIN       string
+	PONumber       string
 }
 
 // QuickInvoice calculates tax, submits to KRA OSCU, and returns the print-ready ReceiptData.
@@ -340,7 +351,7 @@ func (c *Client) QuickInvoice(ctx context.Context, req QuickInvoiceRequest) (*In
 		return nil, ErrNilClient
 	}
 	qty := req.Quantity
-	if qty <= 0 {
+	if qty == 0 {
 		qty = 1
 	}
 	var paidCents int64
@@ -355,6 +366,7 @@ func (c *Client) QuickInvoice(ctx context.Context, req QuickInvoiceRequest) (*In
 	}
 	return c.Hub.Engine.CreateInvoice(ctx, InvoiceRequest{
 		TenantID:         req.TenantID,
+		IdempotencyKey:   req.IdempotencyKey,
 		PaymentMethod:    req.PaymentMethod,
 		PaymentMadeCents: paidCents,
 		PONumber:         req.PONumber,

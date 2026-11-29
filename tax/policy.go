@@ -5,26 +5,25 @@ import "sync"
 // Policy holds customizable Kenyan statutory tax rates in basis points (100 bps == 1%).
 // Host applications can clone DefaultPolicy() and override any rate for future Finance Acts.
 type Policy struct {
-	mu                   sync.RWMutex
-	vatRatesBps          map[TaxType]int64
-	turnoverTaxBps       int64
-	monthlyRentalBps     int64
-	tourismLevyBps       int64
-	withholdingVATBps    int64
-	septEffectiveBps     int64
-	dstBps               int64
-	idfBps               int64
-	rdlBps               int64
-	shifBps              int64
-	housingLevyBps       int64
-	personalReliefCents  int64
-	whtResidentBps       map[WHTCategory]int64
-	whtNonResidentBps    map[WHTCategory]int64
-	customLeviesBps      map[string]int64
+	mu                  sync.RWMutex
+	vatRatesBps         map[TaxType]int64
+	turnoverTaxBps      int64
+	monthlyRentalBps    int64
+	tourismLevyBps      int64
+	withholdingVATBps   int64
+	septEffectiveBps    int64
+	dstBps              int64
+	idfBps              int64
+	rdlBps              int64
+	shifBps             int64
+	housingLevyBps      int64
+	personalReliefCents int64
+	whtResidentBps      map[WHTCategory]int64
+	whtNonResidentBps   map[WHTCategory]int64
+	customLeviesBps     map[string]int64
 }
 
-// DefaultPolicy returns Kenya's current statutory tax rates (VAT Act 2013,
-// Finance Act 2023/2024, Tax Laws Amendment Act 2024).
+// DefaultPolicy returns the bundled tax rates, including historical presets.
 func DefaultPolicy() *Policy {
 	return &Policy{
 		vatRatesBps: map[TaxType]int64{
@@ -34,16 +33,16 @@ func DefaultPolicy() *Policy {
 			TaxNonVAT:    0,
 			TaxReduced:   800,
 		},
-		turnoverTaxBps:      150,  // 1.5%
-		monthlyRentalBps:    750,  // 7.5%
-		tourismLevyBps:      200,  // 2.0%
-		withholdingVATBps:   200,  // 2.0%
-		septEffectiveBps:    300,  // 3.0% (10% deemed profit * 30%)
-		dstBps:              150,  // 1.5% (legacy DST)
-		idfBps:              250,  // 2.5% Import Declaration Fee
-		rdlBps:              200,  // 2.0% Railway Development Levy
-		shifBps:             275,  // 2.75% SHIF
-		housingLevyBps:      150,  // 1.5% Affordable Housing Levy
+		turnoverTaxBps:      150,    // 1.5%
+		monthlyRentalBps:    750,    // 7.5%
+		tourismLevyBps:      200,    // 2.0%
+		withholdingVATBps:   200,    // 2.0%
+		septEffectiveBps:    300,    // 3.0% (10% deemed profit * 30%)
+		dstBps:              150,    // 1.5% (legacy DST)
+		idfBps:              250,    // 2.5% Import Declaration Fee
+		rdlBps:              200,    // 2.0% Railway Development Levy
+		shifBps:             275,    // 2.75% SHIF
+		housingLevyBps:      150,    // 1.5% Affordable Housing Levy
 		personalReliefCents: 240000, // KES 2,400/month
 		whtResidentBps: map[WHTCategory]int64{
 			WHTManagementProfessional: 500,

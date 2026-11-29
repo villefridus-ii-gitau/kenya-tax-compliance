@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
 )
 
 // Client talks to a running Kenya Tax Compliance HTTP server.
@@ -19,18 +21,23 @@ type Client struct {
 	BaseURL    string
 	AuthToken  string
 	HTTPClient *http.Client
+	// UseJSONNumber preserves exact integers in response maps.
+	UseJSONNumber bool
 }
 
 // NewClient validates baseURL and constructs an SDK Client.
 func NewClient(baseURL, authToken string) (*Client, error) {
-	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid base URL %q", baseURL)
+	u, err := httpguard.Endpoint(baseURL, true)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base URL: %w", err)
+	}
+	if u.ForceQuery || u.RawQuery != "" {
+		return nil, errors.New("base URL cannot contain a query")
 	}
 	return &Client{
-		BaseURL:    u.String(),
+		BaseURL:    strings.TrimRight(u.String(), "/"),
 		AuthToken:  authToken,
-		HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		HTTPClient: httpguard.Client(15*time.Second, nil),
 	}, nil
 }
 
@@ -71,16 +78,34 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any) (map
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	raw, err := httpguard.ReadBody(resp.Body, 2<<20)
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("HTTP %d: invalid JSON response", resp.StatusCode)
 	}
-	if resp.StatusCode >= 400 {
-		return out, fmt.Errorf("HTTP %d: %v", resp.StatusCode, out["error"])
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if c.UseJSONNumber {
+		dec.UseNumber()
+	}
+	if err := dec.Decode(&out); err != nil || out == nil {
+		return nil, fmt.Errorf("HTTP %d: expected a JSON object", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return out, &ResponseError{StatusCode: resp.StatusCode, Message: fmt.Sprint(out["error"])}
 	}
 	return out, nil
+}
+
+// ResponseError describes an API error response. The original response map
+// remains available to the caller and can contain a durable fiscal result.
+type ResponseError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *ResponseError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
 }

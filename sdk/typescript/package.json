@@ -1,5 +1,19 @@
 {
   "name": "kenya-tax-compliance",
   "version": "0.1.0",
-  "type": "module"
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test index.test.ts",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "typescript": "6.0.3" }
 }
