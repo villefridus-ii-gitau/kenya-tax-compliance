@@ -1,0 +1,107 @@
+package receipt
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+
+	qrcode "github.com/skip2/go-qrcode"
+)
+
+// GenerateQRPNG renders a KRA verification QR code as PNG bytes.
+func GenerateQRPNG(payload string, sizePx int) ([]byte, error) {
+	if strings.TrimSpace(payload) == "" {
+		return nil, errors.New("QR payload is required")
+	}
+	if sizePx <= 0 {
+		sizePx = 220
+	}
+	return qrcode.Encode(payload, qrcode.Medium, sizePx)
+}
+
+// GenerateQRPNGDataURL renders a KRA verification QR code as a data:image/png;base64 URL.
+func GenerateQRPNGDataURL(payload string, sizePx int) (string, error) {
+	pngBytes, err := GenerateQRPNG(payload, sizePx)
+	if err != nil {
+		return "", err
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes), nil
+}
+
+// GenerateQRSVG renders a crisp vector SVG QR code suitable for HTML/browser printing.
+func GenerateQRSVG(payload string, modulePx int) (string, error) {
+	if strings.TrimSpace(payload) == "" {
+		return "", errors.New("QR payload is required")
+	}
+	if modulePx <= 0 {
+		modulePx = 4
+	}
+	q, err := qrcode.New(payload, qrcode.Medium)
+	if err != nil {
+		return "", err
+	}
+	bitmap := q.Bitmap()
+	n := len(bitmap)
+	size := n * modulePx
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" shape-rendering="crispEdges">`, size, size, size, size)
+	fmt.Fprintf(&b, `<rect width="%d" height="%d" fill="#ffffff"/>`, size, size)
+	b.WriteString(`<path fill="#000000" d="`)
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			if bitmap[y][x] {
+				fmt.Fprintf(&b, "M%d,%dh%dv%dh-%dz", x*modulePx, y*modulePx, modulePx, modulePx, modulePx)
+			}
+		}
+	}
+	b.WriteString(`"/></svg>`)
+	return b.String(), nil
+}
+
+// GenerateQRASCII renders a QR code as ASCII "##" / "  " lines.
+func GenerateQRASCII(payload string) (string, error) {
+	if strings.TrimSpace(payload) == "" {
+		return "", errors.New("QR payload is required")
+	}
+	q, err := qrcode.New(payload, qrcode.Medium)
+	if err != nil {
+		return "", err
+	}
+	return q.ToString(false), nil
+}
+
+// GenerateQRUnicode renders a compact half-block Unicode QR code for terminal/thermal preview.
+func GenerateQRUnicode(payload string) (string, error) {
+	if strings.TrimSpace(payload) == "" {
+		return "", errors.New("QR payload is required")
+	}
+	q, err := qrcode.New(payload, qrcode.Medium)
+	if err != nil {
+		return "", err
+	}
+	bitmap := q.Bitmap()
+	var b strings.Builder
+	for y := 0; y < len(bitmap); y += 2 {
+		for x := 0; x < len(bitmap[y]); x++ {
+			top := bitmap[y][x]
+			bot := false
+			if y+1 < len(bitmap) {
+				bot = bitmap[y+1][x]
+			}
+			switch {
+			case top && bot:
+				b.WriteRune('█')
+			case top && !bot:
+				b.WriteRune('▀')
+			case !top && bot:
+				b.WriteRune('▄')
+			default:
+				b.WriteRune(' ')
+			}
+		}
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}

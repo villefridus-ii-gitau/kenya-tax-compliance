@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kenya Tax Compliance Studio — KRA eTIMS OSCU v2.0</title>
+<style>
+  :root { --bg:#0f172a; --card:#ffffff; --muted:#64748b; --border:#e2e8f0; --accent:#0f766e; --accent2:#b91c1c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#f1f5f9; color:#0f172a; }
+  header { background:var(--bg); color:#fff; padding:16px 24px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+  header h1 { margin:0; font-size:18px; }
+  header .sub { font-size:12px; color:#94a3b8; }
+  nav { display:flex; gap:8px; background:#fff; padding:10px 24px; border-bottom:1px solid var(--border); flex-wrap:wrap; }
+  nav button { border:1px solid var(--border); background:#f8fafc; padding:8px 14px; border-radius:6px; cursor:pointer; font-weight:600; font-size:13px; }
+  nav button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { max-width:1120px; margin:20px auto; padding:0 16px; }
+  .tab { display:none; }
+  .tab.active { display:block; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:18px; margin-bottom:16px; }
+  .card h2 { margin:0 0 12px 0; font-size:16px; }
+  label { display:block; font-size:12px; font-weight:600; color:#475569; margin:10px 0 4px; }
+  input, select { width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:6px; font-size:14px; }
+  .btn { margin-top:12px; background:var(--accent); color:#fff; border:none; padding:10px 16px; border-radius:6px; font-weight:600; cursor:pointer; font-size:13px; }
+  .btn.secondary { background:#334155; }
+  .btn.sm { padding:6px 10px; font-size:12px; margin-top:4px; }
+  pre { background:#0f172a; color:#e2e8f0; padding:12px; border-radius:6px; overflow:auto; font-size:12px; max-height:380px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:8px; }
+  th, td { border:1px solid var(--border); padding:8px; text-align:left; }
+  th { background:#f8fafc; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
+  .badge.A { background:#fef3c7; color:#92400e; }
+  .badge.B { background:#dcfce7; color:#166534; }
+  .badge.C { background:#dbeafe; color:#1e40af; }
+  .badge.D { background:#f1f5f9; color:#334155; }
+  .badge.E { background:#fae8ff; color:#86198f; }
+  iframe.preview { width:100%; height:560px; border:1px solid var(--border); border-radius:6px; background:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Kenya Tax Compliance Studio</h1>
+    <div class="sub">KRA eTIMS OSCU v2.0 · VAT A–E · WHT · WHVAT · TOT · PAYE/SHIF/Housing · Excise · Tourism Levy · SEPT</div>
+  </div>
+  <div id="healthPill" class="sub">Checking status...</div>
+</header>
+<nav>
+  <button class="active" onclick="showTab('calc', this)">1. Quick Calculator &amp; Invoice</button>
+  <button onclick="showTab('guide', this)">2. Kenyan Tax Guide &amp; Classifier</button>
+  <button onclick="showTab('receipt', this)">3. Print-Ready Receipt</button>
+  <button onclick="showTab('oscu', this)">4. OSCU, VAT3 &amp; Audit</button>
+</nav>
+<main>
+  <section id="tab-calc" class="tab active">
+    <div class="grid">
+      <div class="card">
+        <h2>Price &amp; Tax Calculator + Instant eTIMS Invoice</h2>
+        <label>Item / Service Description</label>
+        <input id="c-desc" value="Service : Zoho CPaaS (Pay As You Go)">
+        <label>Price (KES)</label>
+        <input id="c-price" type="number" step="0.01" value="522.00">
+        <label>KRA Tax Category (Code Class 04)</label>
+        <select id="c-tax">
+          <option value="B">B — General Rate (16% VAT)</option>
+          <option value="C">C — Zero-Rated (0%, input VAT claimable)</option>
+          <option value="A">A — Exempt (0%, no input VAT claim)</option>
+          <option value="D">D — Non-VAT (0%, out of scope)</option>
+          <option value="E">E — Reduced Rate (8%)</option>
+        </select>
+        <label>Price Mode</label>
+        <select id="c-mode">
+          <option value="inclusive">Tax Inclusive (extract VAT from price)</option>
+          <option value="exclusive">Tax Exclusive (add VAT on top)</option>
+        </select>
+        <label>Quantity</label>
+        <input id="c-qty" type="number" step="1" value="1">
+        <label>Buyer Name</label>
+        <input id="c-buyer" value="Test Customer">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn" onclick="calcPrice()">Calculate Tax</button>
+          <button class="btn secondary" onclick="issueInvoice()">Issue eTIMS Invoice &amp; Receipt</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Calculation &amp; Fiscal Result</h2>
+        <pre id="calc-out">Click "Calculate Tax" or "Issue eTIMS Invoice" to see exact KRA breakdown.</pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-guide" class="tab">
+    <div class="card">
+      <h2>What Tax Applies? (Smart Kenyan Item/Service Classifier)</h2>
+      <div style="display:flex;gap:8px;">
+        <input id="g-query" placeholder="e.g. Zoho CPaaS, unprocessed maize, exported coffee, hotel stay, medical service" value="exported coffee">
+        <button class="btn" style="margin-top:0;" onclick="suggestTax()">Classify</button>
+      </div>
+      <div id="g-suggest-out" style="margin-top:12px;"></div>
+    </div>
+    <div class="card">
+      <h2>Kenyan Statutory Taxes Reference</h2>
+      <div id="g-list">Loading Kenyan tax guides...</div>
+    </div>
+  </section>
+
+  <section id="tab-receipt" class="tab">
+    <div class="card">
+      <h2>Receipt &amp; Tax Invoice Print Preview</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input id="r-doc-id" placeholder="Document ID (auto-filled after issuing invoice)" style="max-width:340px;">
+        <button class="btn sm" onclick="loadReceipt('html')">Preview HTML</button>
+        <button class="btn sm secondary" onclick="loadReceipt('thermal80')">Thermal 80mm</button>
+        <button class="btn sm secondary" onclick="downloadPDF()">Download PDF</button>
+      </div>
+      <div id="r-preview-wrap" style="margin-top:12px;">
+        <p style="color:#64748b;">Issue an invoice in Tab 1 or enter a Document ID to preview the KRA Tax Invoice with QR code.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-oscu" class="tab">
+    <div class="grid">
+      <div class="card">
+        <h2>OSCU Readiness &amp; VAT3 Return</h2>
+        <button class="btn sm" onclick="loadReadiness()">Refresh Readiness</button>
+        <button class="btn sm secondary" onclick="loadVAT3()">VAT3 Return Summary</button>
+        <pre id="oscu-out">Click a button to inspect readiness or VAT3.</pre>
+      </div>
+      <div class="card">
+        <h2>SHA-256 Audit Chain &amp; Live Verification</h2>
+        <button class="btn sm" onclick="verifyAudit()">Verify Audit Chain</button>
+        <button class="btn sm secondary" onclick="runVerify()">Run Full Live Verification</button>
+        <pre id="audit-out">Click to verify audit hash chain or run full verification suite.</pre>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+const apiBase = window.location.pathname.replace(/\/ui\/?.*$/, '');
+function showTab(name, btn) {
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+async function apiFetch(path, opts) {
+  const res = await fetch(apiBase + path, opts);
+  const txt = await res.text();
+  try { return { ok: res.ok, status: res.status, data: JSON.parse(txt) }; }
+  catch { return { ok: res.ok, status: res.status, data: txt }; }
+}
+async function init() {
+  const h = await apiFetch('/health');
+  document.getElementById('healthPill').textContent = h.ok ? ('Status: OK · ' + (h.data.oscu_environment || 'LOCAL')) : 'Offline';
+  const g = await apiFetch('/v1/tax/guide');
+  if (g.ok && Array.isArray(g.data.guides)) {
+    let html = '<table><thead><tr><th>Code</th><th>Tax</th><th>Rates</th><th>Deadline</th></tr></thead><tbody>';
+    for (const row of g.data.guides) {
+      html += `<tr><td><strong>${row.code}</strong></td><td>${row.name}</td><td>${row.rate_summary}</td><td>${row.filing_deadline}</td></tr>`;
+    }
+    html += '</tbody></table>';
+    document.getElementById('g-list').innerHTML = html;
+  }
+}
+async function calcPrice() {
+  const body = {
+    description: document.getElementById('c-desc').value,
+    major_price: parseFloat(document.getElementById('c-price').value || '0'),
+    tax_type: document.getElementById('c-tax').value,
+    price_mode: document.getElementById('c-mode').value,
+    quantity: parseInt(document.getElementById('c-qty').value || '1', 10)
+  };
+  const r = await apiFetch('/v1/tax/calculate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('calc-out').textContent = JSON.stringify(r.data, null, 2);
+}
+async function issueInvoice() {
+  const price = parseFloat(document.getElementById('c-price').value || '0');
+  const qty = parseInt(document.getElementById('c-qty').value || '1', 10);
+  const body = {
+    buyer: { legal_name: document.getElementById('c-buyer').value },
+    payment_method: 'card',
+    payment_made_cents: Math.round(price * qty * 100),
+    lines: [{
+      item_code: 'ITEM-UI-01',
+      description: document.getElementById('c-desc').value,
+      major_price: price,
+      tax_type: document.getElementById('c-tax').value,
+      price_mode: document.getElementById('c-mode').value,
+      quantity: qty
+    }]
+  };
+  const r = await apiFetch('/v1/invoices', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('calc-out').textContent = JSON.stringify(r.data, null, 2);
+  if (r.ok && r.data && r.data.document && r.data.document.id) {
+    document.getElementById('r-doc-id').value = r.data.document.id;
+    loadReceipt('html');
+  }
+}
+async function suggestTax() {
+  const q = encodeURIComponent(document.getElementById('g-query').value);
+  const r = await apiFetch('/v1/tax/suggest?q=' + q);
+  if (r.ok && Array.isArray(r.data.suggestions)) {
+    let html = '';
+    for (const s of r.data.suggestions) {
+      html += `<div style="border:1px solid #e2e8f0;padding:12px;border-radius:6px;margin-bottom:8px;">
+        <span class="badge ${s.tax_type}">Code ${s.tax_type} (${s.rate_percent})</span>
+        <strong>${s.tax_label}</strong> · Input VAT Claimable: <strong>${s.input_vat_recoverable ? 'YES' : 'NO'}</strong>
+        <div style="font-size:13px;margin-top:4px;">${s.explanation}</div>
+        <div style="font-size:12px;color:#64748b;margin-top:4px;">Legal: ${s.legal_schedule} · UNSPSC Hint: ${s.item_class_hint || 'N/A'}</div>
+      </div>`;
+    }
+    document.getElementById('g-suggest-out').innerHTML = html;
+  }
+}
+async function loadReceipt(fmt) {
+  const id = document.getElementById('r-doc-id').value.trim();
+  if (!id) return;
+  const wrap = document.getElementById('r-preview-wrap');
+  if (fmt === 'html') {
+    wrap.innerHTML = `<iframe class="preview" src="${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=html"></iframe>`;
+  } else {
+    const res = await fetch(`${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=${fmt}`);
+    wrap.innerHTML = `<pre>${await res.text()}</pre>`;
+  }
+}
+function downloadPDF() {
+  const id = document.getElementById('r-doc-id').value.trim();
+  if (!id) return;
+  window.open(`${apiBase}/v1/invoices/${encodeURIComponent(id)}/receipt?format=pdf`, '_blank');
+}
+async function loadReadiness() {
+  const r = await apiFetch('/v1/readiness');
+  document.getElementById('oscu-out').textContent = JSON.stringify(r.data, null, 2);
+}
+async function loadVAT3() {
+  const r = await apiFetch('/v1/reports/vat-return');
+  document.getElementById('oscu-out').textContent = JSON.stringify(r.data, null, 2);
+}
+async function verifyAudit() {
+  const r = await apiFetch('/v1/audit/verify');
+  document.getElementById('audit-out').textContent = JSON.stringify(r.data, null, 2);
+}
+async function runVerify() {
+  const r = await apiFetch('/v1/verify/run', { method: 'POST' });
+  document.getElementById('audit-out').textContent = JSON.stringify(r.data, null, 2);
+}
+init();
+</script>
+</body>
+</html>

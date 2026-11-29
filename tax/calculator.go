@@ -1,0 +1,881 @@
+package tax
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+)
+
+// PriceMode specifies whether an input price is tax-exclusive or tax-inclusive.
+type PriceMode string
+
+const (
+	PriceExclusive PriceMode = "exclusive"
+	PriceInclusive PriceMode = "inclusive"
+)
+
+// NormalizePriceMode normalizes "exclusive"/"excl"/"net" and "inclusive"/"incl"/"gross".
+func NormalizePriceMode(raw string) (PriceMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "exclusive", "excl", "ex", "net":
+		return PriceExclusive, nil
+	case "inclusive", "incl", "inc", "gross":
+		return PriceInclusive, nil
+	default:
+		return "", fmt.Errorf("unknown price mode %q (expected exclusive or inclusive)", raw)
+	}
+}
+
+// PriceInput describes a single line item's pricing and applicable Kenyan taxes.
+type PriceInput struct {
+	ItemCode            string      `json:"item_code,omitempty"`
+	ClassificationCode  string      `json:"classification_code,omitempty"`
+	Description         string      `json:"description,omitempty"`
+	PackageUnit         string      `json:"package_unit,omitempty"`
+	QuantityUnit        string      `json:"quantity_unit,omitempty"`
+	UnitPriceCents      int64       `json:"unit_price_cents,omitempty"`
+	MajorPrice          float64     `json:"major_price,omitempty"`
+	Quantity            int64       `json:"quantity,omitempty"`
+	QuantityMilli       int64       `json:"quantity_milli,omitempty"`
+	TaxType             TaxType     `json:"tax_type,omitempty"`
+	TaxCategory         string      `json:"tax_category,omitempty"`
+	PriceMode           PriceMode   `json:"price_mode,omitempty"`
+	DiscountRateBps     int64       `json:"discount_rate_bps,omitempty"`
+	DiscountCents       int64       `json:"discount_cents,omitempty"`
+	TourismLevy         bool        `json:"tourism_levy,omitempty"`
+	ExciseBps           int64       `json:"excise_bps,omitempty"`
+	ExcisePerUnitCents  int64       `json:"excise_per_unit_cents,omitempty"`
+	WithholdingVAT      bool        `json:"withholding_vat,omitempty"`
+	WithholdingCategory WHTCategory `json:"withholding_category,omitempty"`
+	Resident            bool        `json:"resident,omitempty"`
+}
+
+// LineCalculation holds exact ROUND_HALF_UP tax breakdown for one line.
+type LineCalculation struct {
+	ItemCode            string    `json:"item_code,omitempty"`
+	ClassificationCode  string    `json:"classification_code,omitempty"`
+	Description         string    `json:"description,omitempty"`
+	PackageUnit         string    `json:"package_unit"`
+	QuantityUnit        string    `json:"quantity_unit"`
+	QuantityMilli       int64     `json:"quantity_milli"`
+	UnitPriceCents      int64     `json:"unit_price_cents"`
+	PriceMode           PriceMode `json:"price_mode"`
+	TaxType             TaxType   `json:"tax_type"`
+	TaxRateBps          int64     `json:"tax_rate_bps"`
+	TaxRatePercent      string    `json:"tax_rate_percent"`
+	SupplyCents         int64     `json:"supply_cents"`
+	DiscountCents       int64     `json:"discount_cents"`
+	NetSupplyCents      int64     `json:"net_supply_cents"`
+	ExciseCents         int64     `json:"excise_cents"`
+	TourismLevyCents    int64     `json:"tourism_levy_cents"`
+	TaxableCents        int64     `json:"taxable_cents"`
+	TaxCents            int64     `json:"tax_cents"`
+	TotalCents          int64     `json:"total_cents"`
+	WithholdingVATCents int64     `json:"withholding_vat_cents"`
+	WithholdingTaxCents int64     `json:"withholding_tax_cents"`
+	NetPayableCents     int64     `json:"net_payable_cents"`
+}
+
+// CalculatePrice computes exact Kenyan taxes for a single price/quantity using DefaultPolicy().
+func CalculatePrice(input PriceInput) (*LineCalculation, error) {
+	return DefaultPolicy().CalculatePrice(input)
+}
+
+// CalculatePrice computes exact Kenyan taxes for a single line using Policy rates.
+func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
+	if p == nil {
+		p = DefaultPolicy()
+	}
+	unitPrice := input.UnitPriceCents
+	if unitPrice == 0 && input.MajorPrice != 0 {
+		unitPrice = money.FromMajor(input.MajorPrice)
+	}
+	if unitPrice < 0 {
+		return nil, errors.New("unit price cannot be negative")
+	}
+
+	qtyMilli := input.QuantityMilli
+	if qtyMilli == 0 {
+		if input.Quantity > 0 {
+			qtyMilli = input.Quantity * 1000
+		} else {
+			qtyMilli = 1000
+		}
+	}
+	if qtyMilli <= 0 {
+		return nil, errors.New("quantity must be positive")
+	}
+
+	tt := input.TaxType
+	if tt == "" && input.TaxCategory != "" {
+		norm, err := NormalizeTaxType(input.TaxCategory)
+		if err != nil {
+			return nil, err
+		}
+		tt = norm
+	}
+	if tt == "" {
+		tt = TaxStandard
+	}
+	if _, ok := LookupTaxTypeInfo(tt); !ok {
+		return nil, fmt.Errorf("invalid KRA tax type %q", tt)
+	}
+
+	mode := input.PriceMode
+	if mode == "" {
+		mode = PriceExclusive
+	}
+	if mode != PriceExclusive && mode != PriceInclusive {
+		return nil, fmt.Errorf("invalid price mode %q", mode)
+	}
+
+	vatBps := p.VATRateBps(tt)
+	pkgUnit := strings.TrimSpace(input.PackageUnit)
+	if pkgUnit == "" {
+		pkgUnit = "NT"
+	}
+	qtyUnit := strings.TrimSpace(input.QuantityUnit)
+	if qtyUnit == "" {
+		qtyUnit = "U"
+	}
+
+	grossLine := money.MulDivHalfUp(unitPrice, qtyMilli, 1000)
+
+	discountCents := input.DiscountCents
+	if discountCents == 0 && input.DiscountRateBps > 0 {
+		discountCents = money.ApplyBpsHalfUp(grossLine, input.DiscountRateBps)
+	}
+	if discountCents < 0 || discountCents > grossLine {
+		return nil, errors.New("discount cannot be negative or exceed line supply")
+	}
+	netLine := grossLine - discountCents
+
+	var (
+		netSupplyCents   int64
+		exciseCents      int64
+		tourismLevyCents int64
+		taxableCents     int64
+		taxCents         int64
+		totalCents       int64
+	)
+
+	tourismBps := int64(0)
+	if input.TourismLevy {
+		p.mu.RLock()
+		tourismBps = p.tourismLevyBps
+		p.mu.RUnlock()
+	}
+
+	if mode == PriceExclusive {
+		netSupplyCents = netLine
+		if input.ExcisePerUnitCents > 0 {
+			exciseCents = money.MulDivHalfUp(input.ExcisePerUnitCents, qtyMilli, 1000)
+		} else if input.ExciseBps > 0 {
+			exciseCents = money.ApplyBpsHalfUp(netSupplyCents, input.ExciseBps)
+		}
+		taxableCents = netSupplyCents + exciseCents
+		taxCents = money.ApplyBpsHalfUp(taxableCents, vatBps)
+		if tourismBps > 0 {
+			tourismLevyCents = money.ApplyBpsHalfUp(taxableCents, tourismBps)
+		}
+		totalCents = taxableCents + taxCents + tourismLevyCents
+	} else {
+		// PriceInclusive: extract levies and VAT accurately.
+		totalCents = netLine
+		if input.ExcisePerUnitCents > 0 {
+			exciseCents = money.MulDivHalfUp(input.ExcisePerUnitCents, qtyMilli, 1000)
+			// Gross = (NetSupply + Excise)*(1 + vatBps/10000 + tourismBps/10000)
+			combinedDenom := 10000 + vatBps + tourismBps
+			taxableCents = money.MulDivHalfUp(totalCents, 10000, combinedDenom)
+			if tourismBps > 0 {
+				tourismLevyCents = money.ApplyBpsHalfUp(taxableCents, tourismBps)
+			}
+			taxCents = totalCents - taxableCents - tourismLevyCents
+			netSupplyCents = taxableCents - exciseCents
+		} else {
+			// Combined factor: (1 + exciseBps/10000) * (1 + vatBps/10000 + tourismBps/10000)
+			// Numerator scale: 100_000_000
+			excFactor := 10000 + input.ExciseBps
+			taxFactor := 10000 + vatBps + tourismBps
+			denom := excFactor * taxFactor
+			netSupplyCents = money.MulDivHalfUp(totalCents, 100000000, denom)
+			if input.ExciseBps > 0 {
+				exciseCents = money.ApplyBpsHalfUp(netSupplyCents, input.ExciseBps)
+			}
+			taxableCents = netSupplyCents + exciseCents
+			if tourismBps > 0 {
+				tourismLevyCents = money.ApplyBpsHalfUp(taxableCents, tourismBps)
+			}
+			taxCents = totalCents - taxableCents - tourismLevyCents
+		}
+	}
+
+	var whVATCents int64
+	if input.WithholdingVAT && tt == TaxStandard {
+		p.mu.RLock()
+		whBps := p.withholdingVATBps
+		p.mu.RUnlock()
+		whVATCents = money.ApplyBpsHalfUp(taxableCents, whBps)
+	}
+
+	var whTaxCents int64
+	if input.WithholdingCategory != "" {
+		whtRes, err := p.CalculateWithholdingTax(taxableCents, input.WithholdingCategory, input.Resident)
+		if err != nil {
+			return nil, err
+		}
+		whTaxCents = whtRes.TaxCents
+	}
+
+	netPayable := totalCents - whVATCents - whTaxCents
+	ratePct := fmt.Sprintf("%.2f%%", float64(vatBps)/100.0)
+
+	return &LineCalculation{
+		ItemCode:            input.ItemCode,
+		ClassificationCode:  input.ClassificationCode,
+		Description:         input.Description,
+		PackageUnit:         pkgUnit,
+		QuantityUnit:        qtyUnit,
+		QuantityMilli:       qtyMilli,
+		UnitPriceCents:      unitPrice,
+		PriceMode:           mode,
+		TaxType:             tt,
+		TaxRateBps:          vatBps,
+		TaxRatePercent:      ratePct,
+		SupplyCents:         grossLine,
+		DiscountCents:       discountCents,
+		NetSupplyCents:      netSupplyCents,
+		ExciseCents:         exciseCents,
+		TourismLevyCents:    tourismLevyCents,
+		TaxableCents:        taxableCents,
+		TaxCents:            taxCents,
+		TotalCents:          totalCents,
+		WithholdingVATCents: whVATCents,
+		WithholdingTaxCents: whTaxCents,
+		NetPayableCents:     netPayable,
+	}, nil
+}
+
+// TaxBucket holds aggregated totals for one KRA tax category (A..E).
+type TaxBucket struct {
+	TaxType      TaxType `json:"tax_type"`
+	Label        string  `json:"label"`
+	RateBps      int64   `json:"rate_bps"`
+	RatePercent  int     `json:"rate_percent"`
+	TaxableCents int64   `json:"taxable_cents"`
+	TaxCents     int64   `json:"tax_cents"`
+	TotalCents   int64   `json:"total_cents"`
+}
+
+// TaxSummaryRow represents one row in the printed Tax Summary table.
+type TaxSummaryRow struct {
+	TaxType      TaxType `json:"tax_type"`
+	Details      string  `json:"details"`
+	TaxableCents int64   `json:"taxable_cents"`
+	TaxCents     int64   `json:"tax_cents"`
+}
+
+// InvoiceInput describes a multi-line invoice to calculate.
+type InvoiceInput struct {
+	Lines             []PriceInput `json:"lines"`
+	PaymentMadeCents  int64        `json:"payment_made_cents,omitempty"`
+	IncludeAllBuckets bool         `json:"include_all_buckets,omitempty"`
+}
+
+// InvoiceCalculation holds line-by-line and header-aggregated totals for OSCU & receipt rendering.
+type InvoiceCalculation struct {
+	Lines                []LineCalculation `json:"lines"`
+	BucketA              TaxBucket         `json:"bucket_a"`
+	BucketB              TaxBucket         `json:"bucket_b"`
+	BucketC              TaxBucket         `json:"bucket_c"`
+	BucketD              TaxBucket         `json:"bucket_d"`
+	BucketE              TaxBucket         `json:"bucket_e"`
+	TotalSupplyCents     int64             `json:"total_supply_cents"`
+	TotalDiscountCents   int64             `json:"total_discount_cents"`
+	TotalExciseCents     int64             `json:"total_excise_cents"`
+	TotalTourismLevyCents int64            `json:"total_tourism_levy_cents"`
+	TotalTaxableCents    int64             `json:"total_taxable_cents"`
+	TotalTaxCents        int64             `json:"total_tax_cents"`
+	TotalAmountCents     int64             `json:"total_amount_cents"`
+	TotalWHVATCents      int64             `json:"total_whvat_cents"`
+	TotalWHTaxCents      int64             `json:"total_wht_cents"`
+	NetPayableCents      int64             `json:"net_payable_cents"`
+	PaymentMadeCents     int64             `json:"payment_made_cents"`
+	BalanceDueCents      int64             `json:"balance_due_cents"`
+	TaxSummary           []TaxSummaryRow   `json:"tax_summary"`
+}
+
+// CalculateInvoice computes exact line-level and header-level totals using DefaultPolicy().
+func CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, error) {
+	return DefaultPolicy().CalculateInvoice(input)
+}
+
+// CalculateInvoice computes exact line-level and header-level totals using Policy rates.
+func (p *Policy) CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, error) {
+	if p == nil {
+		p = DefaultPolicy()
+	}
+	if len(input.Lines) == 0 {
+		return nil, errors.New("invoice must contain at least one line item")
+	}
+
+	initBucket := func(tt TaxType) TaxBucket {
+		info, _ := LookupTaxTypeInfo(tt)
+		bps := p.VATRateBps(tt)
+		return TaxBucket{
+			TaxType:     tt,
+			Label:       info.SummaryLabel,
+			RateBps:     bps,
+			RatePercent: int(bps / 100),
+		}
+	}
+
+	res := &InvoiceCalculation{
+		Lines:            make([]LineCalculation, 0, len(input.Lines)),
+		BucketA:          initBucket(TaxExempt),
+		BucketB:          initBucket(TaxStandard),
+		BucketC:          initBucket(TaxZeroRated),
+		BucketD:          initBucket(TaxNonVAT),
+		BucketE:          initBucket(TaxReduced),
+		PaymentMadeCents: input.PaymentMadeCents,
+	}
+
+	for i, lineIn := range input.Lines {
+		lc, err := p.CalculatePrice(lineIn)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		res.Lines = append(res.Lines, *lc)
+		res.TotalSupplyCents += lc.SupplyCents
+		res.TotalDiscountCents += lc.DiscountCents
+		res.TotalExciseCents += lc.ExciseCents
+		res.TotalTourismLevyCents += lc.TourismLevyCents
+		res.TotalTaxableCents += lc.TaxableCents
+		res.TotalTaxCents += lc.TaxCents
+		res.TotalAmountCents += lc.TotalCents
+		res.TotalWHVATCents += lc.WithholdingVATCents
+		res.TotalWHTaxCents += lc.WithholdingTaxCents
+		res.NetPayableCents += lc.NetPayableCents
+
+		var b *TaxBucket
+		switch lc.TaxType {
+		case TaxExempt:
+			b = &res.BucketA
+		case TaxStandard:
+			b = &res.BucketB
+		case TaxZeroRated:
+			b = &res.BucketC
+		case TaxNonVAT:
+			b = &res.BucketD
+		case TaxReduced:
+			b = &res.BucketE
+		}
+		b.TaxableCents += lc.TaxableCents
+		b.TaxCents += lc.TaxCents
+		b.TotalCents += lc.TotalCents
+	}
+
+	res.BalanceDueCents = res.TotalAmountCents - res.PaymentMadeCents
+
+	// Match standard KRA Tax Invoice summary order: B (16%), C (0%), A (Exempt), plus D & E when used.
+	res.TaxSummary = []TaxSummaryRow{
+		{TaxType: TaxStandard, Details: res.BucketB.Label, TaxableCents: res.BucketB.TaxableCents, TaxCents: res.BucketB.TaxCents},
+		{TaxType: TaxZeroRated, Details: res.BucketC.Label, TaxableCents: res.BucketC.TaxableCents, TaxCents: res.BucketC.TaxCents},
+		{TaxType: TaxExempt, Details: res.BucketA.Label, TaxableCents: res.BucketA.TaxableCents, TaxCents: res.BucketA.TaxCents},
+	}
+	if input.IncludeAllBuckets || res.BucketD.TaxableCents > 0 || res.BucketD.TaxCents > 0 {
+		res.TaxSummary = append(res.TaxSummary, TaxSummaryRow{
+			TaxType: TaxNonVAT, Details: res.BucketD.Label, TaxableCents: res.BucketD.TaxableCents, TaxCents: res.BucketD.TaxCents,
+		})
+	}
+	if input.IncludeAllBuckets || res.BucketE.TaxableCents > 0 || res.BucketE.TaxCents > 0 {
+		res.TaxSummary = append(res.TaxSummary, TaxSummaryRow{
+			TaxType: TaxReduced, Details: res.BucketE.Label, TaxableCents: res.BucketE.TaxableCents, TaxCents: res.BucketE.TaxCents,
+		})
+	}
+
+	return res, nil
+}
+
+// CalculateVAT is a stateless helper for single-amount Kenyan VAT math.
+func CalculateVAT(amountCents int64, taxType TaxType, mode PriceMode) (taxableCents, taxCents, totalCents int64, err error) {
+	lc, err := CalculatePrice(PriceInput{
+		UnitPriceCents: amountCents,
+		Quantity:       1,
+		TaxType:        taxType,
+		PriceMode:      mode,
+	})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return lc.TaxableCents, lc.TaxCents, lc.TotalCents, nil
+}
+
+// WHTCategory enumerates Kenyan Withholding Tax categories under the Income Tax Act.
+type WHTCategory string
+
+const (
+	WHTManagementProfessional WHTCategory = "management_professional"
+	WHTConsultancyAgency      WHTCategory = "consultancy_agency"
+	WHTContractual            WHTCategory = "contractual"
+	WHTDividends              WHTCategory = "dividends"
+	WHTInterest               WHTCategory = "interest"
+	WHTRoyalties              WHTCategory = "royalties"
+	WHTRentImmovable          WHTCategory = "rent_immovable"
+	WHTWinnings               WHTCategory = "winnings"
+	WHTDigitalContent         WHTCategory = "digital_content"
+	WHTSalesPromotion         WHTCategory = "sales_promotion"
+	WHTTelecom                WHTCategory = "telecom"
+)
+
+// WHTCalculation holds Withholding Tax results.
+type WHTCalculation struct {
+	Category       WHTCategory `json:"category"`
+	Resident       bool        `json:"resident"`
+	GrossCents     int64       `json:"gross_cents"`
+	RateBps        int64       `json:"rate_bps"`
+	TaxCents       int64       `json:"tax_cents"`
+	NetPayableCents int64      `json:"net_payable_cents"`
+	RemittanceRule string      `json:"remittance_rule"`
+}
+
+// CalculateWithholdingTax computes Kenyan WHT using DefaultPolicy().
+func CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bool) (*WHTCalculation, error) {
+	return DefaultPolicy().CalculateWithholdingTax(grossCents, category, resident)
+}
+
+// CalculateWithholdingTax computes Kenyan WHT using Policy rates.
+func (p *Policy) CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bool) (*WHTCalculation, error) {
+	if grossCents < 0 {
+		return nil, errors.New("gross amount cannot be negative")
+	}
+	p.mu.RLock()
+	var bps int64
+	var ok bool
+	if resident {
+		bps, ok = p.whtResidentBps[category]
+	} else {
+		bps, ok = p.whtNonResidentBps[category]
+	}
+	p.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown Kenyan WHT category %q", category)
+	}
+	taxCents := money.ApplyBpsHalfUp(grossCents, bps)
+	return &WHTCalculation{
+		Category:        category,
+		Resident:        resident,
+		GrossCents:      grossCents,
+		RateBps:         bps,
+		TaxCents:        taxCents,
+		NetPayableCents: grossCents - taxCents,
+		RemittanceRule:  "Remit to KRA iTax within 5 working days after deduction",
+	}, nil
+}
+
+// WHVATCalculation holds Kenyan 2% Withholding VAT results.
+type WHVATCalculation struct {
+	TaxableCents         int64 `json:"taxable_cents"`
+	TotalVATCents        int64 `json:"total_vat_cents"`
+	WithheldVATCents     int64 `json:"withheld_vat_cents"`
+	PayableToSupplierVAT int64 `json:"payable_to_supplier_vat_cents"`
+	GrossPayableCents    int64 `json:"gross_payable_cents"`
+	NetToSupplierCents   int64 `json:"net_to_supplier_cents"`
+}
+
+// CalculateWithholdingVAT computes 2% Withholding VAT (leaving 14% VAT payable to supplier).
+func CalculateWithholdingVAT(taxableCents int64) (*WHVATCalculation, error) {
+	if taxableCents < 0 {
+		return nil, errors.New("taxable amount cannot be negative")
+	}
+	totalVAT := money.ApplyBpsHalfUp(taxableCents, 1600)
+	whVAT := money.ApplyBpsHalfUp(taxableCents, 200)
+	supVAT := totalVAT - whVAT
+	return &WHVATCalculation{
+		TaxableCents:         taxableCents,
+		TotalVATCents:        totalVAT,
+		WithheldVATCents:     whVAT,
+		PayableToSupplierVAT: supVAT,
+		GrossPayableCents:    taxableCents + totalVAT,
+		NetToSupplierCents:   taxableCents + supVAT,
+	}, nil
+}
+
+// TOTCalculation holds Kenya Turnover Tax (1.5% final tax) results.
+type TOTCalculation struct {
+	GrossSalesCents int64  `json:"gross_sales_cents"`
+	RateBps         int64  `json:"rate_bps"`
+	TaxCents        int64  `json:"tax_cents"`
+	ThresholdNote   string `json:"threshold_note"`
+	DueDateRule     string `json:"due_date_rule"`
+}
+
+// CalculateTurnoverTax computes Kenyan Turnover Tax (default 1.5% on gross sales).
+func CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
+	return DefaultPolicy().CalculateTurnoverTax(grossSalesCents)
+}
+
+// CalculateTurnoverTax computes Kenyan Turnover Tax using Policy rate.
+func (p *Policy) CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
+	if grossSalesCents < 0 {
+		return nil, errors.New("gross sales cannot be negative")
+	}
+	p.mu.RLock()
+	bps := p.turnoverTaxBps
+	p.mu.RUnlock()
+	return &TOTCalculation{
+		GrossSalesCents: grossSalesCents,
+		RateBps:         bps,
+		TaxCents:        money.ApplyBpsHalfUp(grossSalesCents, bps),
+		ThresholdNote:   "Applies to resident businesses with annual turnover KES 1,000,000 to KES 25,000,000",
+		DueDateRule:     "File and pay by the 20th day of the following month",
+	}, nil
+}
+
+// MRICalculation holds Monthly Rental Income tax (7.5% final tax) results.
+type MRICalculation struct {
+	GrossRentCents int64  `json:"gross_rent_cents"`
+	RateBps        int64  `json:"rate_bps"`
+	TaxCents       int64  `json:"tax_cents"`
+	ThresholdNote  string `json:"threshold_note"`
+}
+
+// CalculateMonthlyRentalIncome computes Kenyan 7.5% Monthly Rental Income tax.
+func CalculateMonthlyRentalIncome(grossRentCents int64) (*MRICalculation, error) {
+	if grossRentCents < 0 {
+		return nil, errors.New("gross rent cannot be negative")
+	}
+	const bps = 750
+	return &MRICalculation{
+		GrossRentCents: grossRentCents,
+		RateBps:        bps,
+		TaxCents:       money.ApplyBpsHalfUp(grossRentCents, bps),
+		ThresholdNote:  "Applies to resident landlords earning residential rent KES 288,000 to KES 15,000,000 per year",
+	}, nil
+}
+
+// ExciseInput configures an Excise Duty calculation.
+type ExciseInput struct {
+	BaseCents       int64  `json:"base_cents"`
+	Preset          string `json:"preset,omitempty"` // telecom, mobile_money, financial_services, betting
+	RateBps         int64  `json:"rate_bps,omitempty"`
+	SpecificPerUnit int64  `json:"specific_per_unit_cents,omitempty"`
+	Units           int64  `json:"units,omitempty"`
+	IncludeVAT      bool   `json:"include_vat,omitempty"`
+}
+
+// ExciseCalculation holds Excise Duty + optional VAT results.
+type ExciseCalculation struct {
+	Preset      string `json:"preset,omitempty"`
+	BaseCents   int64  `json:"base_cents"`
+	RateBps     int64  `json:"rate_bps"`
+	ExciseCents int64  `json:"excise_cents"`
+	VATCents    int64  `json:"vat_cents"`
+	TotalCents  int64  `json:"total_cents"`
+}
+
+// CalculateExciseDuty computes Kenyan Excise Duty and optional 16% VAT on (base + excise).
+func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
+	if in.BaseCents < 0 {
+		return nil, errors.New("base amount cannot be negative")
+	}
+	bps := in.RateBps
+	if bps == 0 && in.Preset != "" {
+		switch strings.ToLower(strings.TrimSpace(in.Preset)) {
+		case "telecom", "airtime", "mobile_money":
+			bps = 1500 // 15%
+		case "financial_services", "bank_fees", "betting", "gaming":
+			bps = 2000 // 20%
+		default:
+			return nil, fmt.Errorf("unknown excise preset %q", in.Preset)
+		}
+	}
+	var excise int64
+	if in.SpecificPerUnit > 0 {
+		u := in.Units
+		if u <= 0 {
+			u = 1
+		}
+		excise = in.SpecificPerUnit * u
+	} else {
+		excise = money.ApplyBpsHalfUp(in.BaseCents, bps)
+	}
+	var vat int64
+	if in.IncludeVAT {
+		vat = money.ApplyBpsHalfUp(in.BaseCents+excise, 1600)
+	}
+	return &ExciseCalculation{
+		Preset:      in.Preset,
+		BaseCents:   in.BaseCents,
+		RateBps:     bps,
+		ExciseCents: excise,
+		VATCents:    vat,
+		TotalCents:  in.BaseCents + excise + vat,
+	}, nil
+}
+
+// TourismLevyCalculation holds Catering & Tourism Development Levy (2%) + optional 16% VAT results.
+type TourismLevyCalculation struct {
+	BaseCents        int64 `json:"base_cents"`
+	TourismLevyCents int64 `json:"tourism_levy_cents"`
+	VATCents         int64 `json:"vat_cents"`
+	TotalCents       int64 `json:"total_cents"`
+}
+
+// CalculateTourismLevy computes 2% CTDL and optional 16% VAT (non-compounding).
+func CalculateTourismLevy(amountCents int64, includeVAT bool, mode PriceMode) (*TourismLevyCalculation, error) {
+	tt := TaxNonVAT
+	if includeVAT {
+		tt = TaxStandard
+	}
+	lc, err := CalculatePrice(PriceInput{
+		UnitPriceCents: amountCents,
+		Quantity:       1,
+		TaxType:        tt,
+		PriceMode:      mode,
+		TourismLevy:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &TourismLevyCalculation{
+		BaseCents:        lc.TaxableCents,
+		TourismLevyCents: lc.TourismLevyCents,
+		VATCents:         lc.TaxCents,
+		TotalCents:       lc.TotalCents,
+	}, nil
+}
+
+// SEPTCalculation holds Significant Economic Presence Tax (3% effective on gross) results.
+type SEPTCalculation struct {
+	GrossTurnoverCents int64  `json:"gross_turnover_cents"`
+	DeemedProfitCents  int64  `json:"deemed_profit_cents"`
+	TaxCents           int64  `json:"tax_cents"`
+	EffectiveRateBps   int64  `json:"effective_rate_bps"`
+	Note               string `json:"note"`
+}
+
+// CalculateSEPT computes Kenyan Significant Economic Presence Tax (10% deemed profit * 30% = 3% effective).
+func CalculateSEPT(grossTurnoverCents int64) (*SEPTCalculation, error) {
+	if grossTurnoverCents < 0 {
+		return nil, errors.New("gross turnover cannot be negative")
+	}
+	deemed := money.ApplyBpsHalfUp(grossTurnoverCents, 1000)
+	taxCents := money.ApplyBpsHalfUp(deemed, 3000)
+	return &SEPTCalculation{
+		GrossTurnoverCents: grossTurnoverCents,
+		DeemedProfitCents:  deemed,
+		TaxCents:           taxCents,
+		EffectiveRateBps:   300,
+		Note:               "Replaced DST under Tax Laws (Amendment) Act 2024; due by 20th of following month",
+	}, nil
+}
+
+// CalculateDST computes legacy 1.5% Digital Service Tax.
+func CalculateDST(grossTurnoverCents int64) int64 {
+	if grossTurnoverCents <= 0 {
+		return 0
+	}
+	return money.ApplyBpsHalfUp(grossTurnoverCents, 150)
+}
+
+// PAYEInput describes monthly Kenyan employee payroll inputs.
+type PAYEInput struct {
+	GrossSalaryCents       int64 `json:"gross_salary_cents"`
+	BenefitsCents          int64 `json:"benefits_cents,omitempty"`
+	InsuranceReliefCents   int64 `json:"insurance_relief_cents,omitempty"`
+	MortgageInterestCents  int64 `json:"mortgage_interest_cents,omitempty"`
+	ExemptNSSF             bool  `json:"exempt_nssf,omitempty"`
+}
+
+// PAYECalculation holds full Kenyan monthly payroll deductions (NSSF, SHIF, Housing Levy, PAYE).
+type PAYECalculation struct {
+	GrossPayCents          int64 `json:"gross_pay_cents"`
+	NSSFEmployeeCents      int64 `json:"nssf_employee_cents"`
+	NSSFEmployerCents      int64 `json:"nssf_employer_cents"`
+	SHIFCents              int64 `json:"shif_cents"`
+	HousingEmployeeCents   int64 `json:"housing_employee_cents"`
+	HousingEmployerCents   int64 `json:"housing_employer_cents"`
+	AllowableDeductions    int64 `json:"allowable_deductions_cents"`
+	TaxableIncomeCents     int64 `json:"taxable_income_cents"`
+	GrossPAYECents         int64 `json:"gross_paye_cents"`
+	PersonalReliefCents    int64 `json:"personal_relief_cents"`
+	InsuranceReliefCents   int64 `json:"insurance_relief_cents"`
+	NetPAYECents           int64 `json:"net_paye_cents"`
+	TotalDeductionsCents   int64 `json:"total_deductions_cents"`
+	NetPayCents            int64 `json:"net_pay_cents"`
+	TotalEmployerCostCents int64 `json:"total_employer_cost_cents"`
+}
+
+// CalculatePAYE computes monthly Kenyan PAYE, NSSF, SHIF (2.75%), and Affordable Housing Levy (1.5%).
+func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
+	if in.GrossSalaryCents < 0 {
+		return nil, errors.New("gross salary cannot be negative")
+	}
+	gross := in.GrossSalaryCents + in.BenefitsCents
+
+	// NSSF: 6% up to Tier II cap (KES 36,000 => max KES 2,160/mo; updated 2025/2026 Tier II 72,000 => 4,320/mo).
+	var nssf int64
+	if !in.ExemptNSSF {
+		nssfBase := gross
+		const tierIICap = 7200000 // KES 72,000
+		if nssfBase > tierIICap {
+			nssfBase = tierIICap
+		}
+		nssf = money.ApplyBpsHalfUp(nssfBase, 600)
+	}
+
+	// SHIF: 2.75% of gross (minimum KES 300), allowable deduction per Tax Laws Amendment Act 2024.
+	shif := money.ApplyBpsHalfUp(gross, 275)
+	if gross > 0 && shif < 30000 {
+		shif = 30000
+	}
+
+	// Affordable Housing Levy: 1.5% employee (allowable deduction) + 1.5% employer.
+	housing := money.ApplyBpsHalfUp(gross, 150)
+
+	allowable := nssf + shif + housing + in.MortgageInterestCents
+	taxable := gross - allowable
+	if taxable < 0 {
+		taxable = 0
+	}
+
+	// Graduated monthly PAYE bands (in cents):
+	// 0 - 24,000 @ 10%
+	// 24,000 - 32,333 @ 25%
+	// 32,333 - 500,000 @ 30%
+	// 500,000 - 800,000 @ 32.5%
+	// > 800,000 @ 35%
+	type band struct {
+		width int64
+		bps   int64
+	}
+	bands := []band{
+		{2400000, 1000},
+		{833300, 2500},
+		{46766700, 3000},
+		{30000000, 3250},
+		{1<<62 - 1, 3500},
+	}
+	rem := taxable
+	var grossPAYE int64
+	for _, b := range bands {
+		if rem <= 0 {
+			break
+		}
+		slice := rem
+		if slice > b.width {
+			slice = b.width
+		}
+		grossPAYE += money.ApplyBpsHalfUp(slice, b.bps)
+		rem -= slice
+	}
+
+	personalRelief := int64(240000) // KES 2,400/mo
+	netPAYE := grossPAYE - personalRelief - in.InsuranceReliefCents
+	if netPAYE < 0 {
+		netPAYE = 0
+	}
+	totalDed := nssf + shif + housing + netPAYE
+	netPay := gross - totalDed
+	if netPay < 0 {
+		netPay = 0
+	}
+
+	return &PAYECalculation{
+		GrossPayCents:          gross,
+		NSSFEmployeeCents:      nssf,
+		NSSFEmployerCents:      nssf,
+		SHIFCents:              shif,
+		HousingEmployeeCents:   housing,
+		HousingEmployerCents:   housing,
+		AllowableDeductions:    allowable,
+		TaxableIncomeCents:     taxable,
+		GrossPAYECents:         grossPAYE,
+		PersonalReliefCents:    personalRelief,
+		InsuranceReliefCents:   in.InsuranceReliefCents,
+		NetPAYECents:           netPAYE,
+		TotalDeductionsCents:   totalDed,
+		NetPayCents:            netPay,
+		TotalEmployerCostCents: gross + nssf + housing,
+	}, nil
+}
+
+// ImportDutyInput configures Kenyan customs import tax calculations.
+type ImportDutyInput struct {
+	CIFCents       int64 `json:"cif_cents"`
+	DutyRateBps    int64 `json:"duty_rate_bps"`
+	ExciseRateBps  int64 `json:"excise_rate_bps,omitempty"`
+	VATRateBps     int64 `json:"vat_rate_bps,omitempty"` // defaults to 1600 (16%)
+	IDFRateBps     int64 `json:"idf_rate_bps,omitempty"` // defaults to 250 (2.5%)
+	RDLRateBps     int64 `json:"rdl_rate_bps,omitempty"` // defaults to 200 (2.0%)
+}
+
+// ImportDutyCalculation holds Kenyan customs import taxes (Duty, Excise, VAT, IDF, RDL).
+type ImportDutyCalculation struct {
+	CIFCents         int64 `json:"cif_cents"`
+	ImportDutyCents  int64 `json:"import_duty_cents"`
+	ExciseDutyCents  int64 `json:"excise_duty_cents"`
+	ImportVATCents   int64 `json:"import_vat_cents"`
+	IDFCents         int64 `json:"idf_cents"`
+	RDLCents         int64 `json:"rdl_cents"`
+	TotalTaxesCents  int64 `json:"total_taxes_cents"`
+	LandedCostCents  int64 `json:"landed_cost_cents"`
+}
+
+// CalculateImportDuties computes Kenyan customs duties, IDF (2.5%), RDL (2%), Excise, and 16% Import VAT.
+func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalculation, error) {
+	if in.CIFCents < 0 {
+		return nil, errors.New("CIF value cannot be negative")
+	}
+	vatBps := in.VATRateBps
+	if vatBps == 0 {
+		vatBps = 1600
+	}
+	idfBps := in.IDFRateBps
+	if idfBps == 0 {
+		idfBps = 250
+	}
+	rdlBps := in.RDLRateBps
+	if rdlBps == 0 {
+		rdlBps = 200
+	}
+	duty := money.ApplyBpsHalfUp(in.CIFCents, in.DutyRateBps)
+	excise := money.ApplyBpsHalfUp(in.CIFCents+duty, in.ExciseRateBps)
+	importVAT := money.ApplyBpsHalfUp(in.CIFCents+duty+excise, vatBps)
+	idf := money.ApplyBpsHalfUp(in.CIFCents, idfBps)
+	rdl := money.ApplyBpsHalfUp(in.CIFCents, rdlBps)
+	totalTax := duty + excise + importVAT + idf + rdl
+	return &ImportDutyCalculation{
+		CIFCents:        in.CIFCents,
+		ImportDutyCents: duty,
+		ExciseDutyCents: excise,
+		ImportVATCents:  importVAT,
+		IDFCents:        idf,
+		RDLCents:        rdl,
+		TotalTaxesCents: totalTax,
+		LandedCostCents: in.CIFCents + totalTax,
+	}, nil
+}
+
+// CalculateCIT computes Kenyan Corporate Income Tax (30% resident, 37.5% non-resident branch).
+func CalculateCIT(taxableProfitCents int64, resident bool) int64 {
+	if taxableProfitCents <= 0 {
+		return 0
+	}
+	bps := int64(3750)
+	if resident {
+		bps = 3000
+	}
+	return money.ApplyBpsHalfUp(taxableProfitCents, bps)
+}
+
+// CalculateCGT computes Kenyan Capital Gains Tax (15% of net gain).
+func CalculateCGT(netGainCents int64) int64 {
+	if netGainCents <= 0 {
+		return 0
+	}
+	return money.ApplyBpsHalfUp(netGainCents, 1500)
+}

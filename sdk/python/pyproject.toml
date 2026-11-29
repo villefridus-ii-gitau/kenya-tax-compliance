@@ -1,0 +1,5 @@
+[project]
+name = "kenya-tax-compliance"
+version = "0.1.0"
+description = "Zero-dependency Python SDK for Kenya Tax Compliance (KRA eTIMS OSCU v2.0)"
+requires-python = ">=3.9"
