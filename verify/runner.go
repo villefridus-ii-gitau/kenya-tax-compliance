@@ -11,14 +11,14 @@ import (
 	"net/http/httptest"
 	"strings"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/api"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/receipt"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	sqlstore "github.com/kenya-tax-compliance/kenya-tax-compliance/store/sql"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/taxhub"
+	"github.com/mwangigitau/kenya-tax-compliance/api"
+	"github.com/mwangigitau/kenya-tax-compliance/engine"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/receipt"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	sqlstore "github.com/mwangigitau/kenya-tax-compliance/store/sql"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
 )
 
 // CheckResult records one verification check outcome.
@@ -146,7 +146,7 @@ func (r *Runner) Run(ctx context.Context) *VerificationReport {
 	wht, e1 := tax.CalculateWithholdingTax(100000, tax.WHTManagementProfessional, true)
 	whv, e2 := tax.CalculateWithholdingVAT(100000)
 	tot, e3 := tax.CalculateTurnoverTax(1000000)
-	paye, e4 := tax.CalculatePAYE(tax.PAYEInput{GrossSalaryCents: 10000000})
+	paye, e4 := tax.CalculatePAYEForMonth(tax.PAYEInput{GrossSalaryCents: 10000000}, "2026-02")
 	sept, e5 := tax.CalculateSEPT(1000000)
 	var statErr error
 	for _, e := range []error{e1, e2, e3, e4, e5} {
@@ -155,7 +155,8 @@ func (r *Runner) Run(ctx context.Context) *VerificationReport {
 			break
 		}
 	}
-	if statErr == nil && (wht.TaxCents != 5000 || whv.WithheldVATCents != 2000 || tot.TaxCents != 15000 || paye.SHIFCents != 275000 || sept.TaxCents != 30000) {
+	if statErr == nil && (wht.TaxCents != 5000 || whv.WithheldVATCents != 2000 || tot.TaxCents != 15000 ||
+		paye.SHIFCents != 275000 || paye.NSSFEmployeeCents != 600000 || sept.TaxCents != 30000) {
 		statErr = errors.New("statutory calculator mismatch")
 	}
 	record("statutory_tax_calculators", "WHT, WHVAT, TOT, PAYE/SHIF/Housing, SEPT verified", statErr)

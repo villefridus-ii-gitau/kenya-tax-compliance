@@ -5,7 +5,7 @@
 // local simulator. Production clients use registered devices and a durable
 // SQL store. The repository's tax guide explains the bundled statutory presets.
 //
-//	import ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
+//	import ktc "github.com/mwangigitau/kenya-tax-compliance"
 //
 //	client, err := ktc.NewMemoryClient()
 //	defer client.Close()
@@ -24,18 +24,18 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/api"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/audit"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/receipt"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/redaction"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/routes"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	sqlstore "github.com/kenya-tax-compliance/kenya-tax-compliance/store/sql"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/taxhub"
+	"github.com/mwangigitau/kenya-tax-compliance/api"
+	"github.com/mwangigitau/kenya-tax-compliance/audit"
+	"github.com/mwangigitau/kenya-tax-compliance/engine"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/receipt"
+	"github.com/mwangigitau/kenya-tax-compliance/redaction"
+	"github.com/mwangigitau/kenya-tax-compliance/routes"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	sqlstore "github.com/mwangigitau/kenya-tax-compliance/store/sql"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
 )
 
 // ---------------------------------------------------------------------------
@@ -49,38 +49,41 @@ type (
 	Money = money.Money
 	Qty   = money.Qty
 
-	TaxType            = tax.TaxType
-	PaymentType        = tax.PaymentType
-	ReceiptType        = tax.ReceiptType
-	SalesType          = tax.SalesType
-	SalesStatus        = tax.SalesStatus
-	RefundReasonCode   = tax.RefundReasonCode
-	StockIOType        = tax.StockIOType
-	ItemType           = tax.ItemType
-	PriceMode          = tax.PriceMode
-	Policy             = tax.Policy
-	PriceInput         = tax.PriceInput
-	LineCalculation    = tax.LineCalculation
-	InvoiceInput       = tax.InvoiceInput
-	InvoiceCalculation = tax.InvoiceCalculation
-	TaxSummaryRow      = tax.TaxSummaryRow
-	WHTCategory        = tax.WHTCategory
-	WHTCalculation     = tax.WHTCalculation
-	WHVATCalculation   = tax.WHVATCalculation
-	TOTCalculation     = tax.TOTCalculation
-	MRICalculation     = tax.MRICalculation
-	ExciseInput        = tax.ExciseInput
-	ExciseCalculation  = tax.ExciseCalculation
-	TourismLevyCalc    = tax.TourismLevyCalculation
-	SEPTCalculation    = tax.SEPTCalculation
-	PAYEInput          = tax.PAYEInput
-	PAYECalculation    = tax.PAYECalculation
-	ImportDutyInput    = tax.ImportDutyInput
-	ImportDutyCalc     = tax.ImportDutyCalculation
-	TaxGuideEntry      = tax.TaxGuideEntry
-	ScheduleItem       = tax.ScheduleItem
-	TaxSuggestion      = tax.TaxSuggestion
-	ResultCodeInfo     = tax.ResultCodeInfo
+	TaxType                        = tax.TaxType
+	PaymentType                    = tax.PaymentType
+	ReceiptType                    = tax.ReceiptType
+	SalesType                      = tax.SalesType
+	SalesStatus                    = tax.SalesStatus
+	RefundReasonCode               = tax.RefundReasonCode
+	StockIOType                    = tax.StockIOType
+	ItemType                       = tax.ItemType
+	PriceMode                      = tax.PriceMode
+	Policy                         = tax.Policy
+	PriceInput                     = tax.PriceInput
+	LineCalculation                = tax.LineCalculation
+	InvoiceInput                   = tax.InvoiceInput
+	InvoiceCalculation             = tax.InvoiceCalculation
+	TaxSummaryRow                  = tax.TaxSummaryRow
+	WHTCategory                    = tax.WHTCategory
+	WHTCalculation                 = tax.WHTCalculation
+	WHVATCalculation               = tax.WHVATCalculation
+	TOTCalculation                 = tax.TOTCalculation
+	MRICalculation                 = tax.MRICalculation
+	ExciseInput                    = tax.ExciseInput
+	ExciseCalculation              = tax.ExciseCalculation
+	BettingGamingExciseInput       = tax.BettingGamingExciseInput
+	BettingGamingExciseCalculation = tax.BettingGamingExciseCalculation
+	TourismLevyCalc                = tax.TourismLevyCalculation
+	SEPTCalculation                = tax.SEPTCalculation
+	PAYEInput                      = tax.PAYEInput
+	PAYECalculation                = tax.PAYECalculation
+	CITCalculation                 = tax.CITCalculation
+	ImportDutyInput                = tax.ImportDutyInput
+	ImportDutyCalc                 = tax.ImportDutyCalculation
+	TaxGuideEntry                  = tax.TaxGuideEntry
+	ScheduleItem                   = tax.ScheduleItem
+	TaxSuggestion                  = tax.TaxSuggestion
+	ResultCodeInfo                 = tax.ResultCodeInfo
 
 	Environment                = oscu.Environment
 	EvidenceSource             = oscu.EvidenceSource
@@ -142,6 +145,7 @@ type (
 
 var (
 	ErrNilClient            = errors.New("kenyatax client is not initialized")
+	ErrUnsupportedTaxPeriod = tax.ErrUnsupportedTaxPeriod
 	ErrInvalidKRAPIN        = money.ErrInvalidKRAPIN
 	ErrInvalidKenyanPhone   = money.ErrInvalidKenyanPhone
 	ErrBlindRetry           = engine.ErrBlindRetry
@@ -217,6 +221,11 @@ func CalculateMonthlyRentalIncome(grossCents int64) (*MRICalculation, error) {
 func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 	return tax.CalculateExciseDuty(in)
 }
+
+// CalculateBettingGamingExcise applies deposit excise for the transaction date.
+func CalculateBettingGamingExcise(in BettingGamingExciseInput) (*BettingGamingExciseCalculation, error) {
+	return tax.CalculateBettingGamingExcise(in)
+}
 func CalculateTourismLevy(amountCents int64, includeVAT bool, mode PriceMode) (*TourismLevyCalc, error) {
 	return tax.CalculateTourismLevy(amountCents, includeVAT, mode)
 }
@@ -225,6 +234,16 @@ func CalculateSEPT(grossCents int64) (*SEPTCalculation, error) {
 }
 func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
 	return tax.CalculatePAYE(in)
+}
+
+// CalculatePAYEForMonth estimates cash-salary payroll for a resident in YYYY-MM.
+func CalculatePAYEForMonth(in PAYEInput, payrollMonth string) (*PAYECalculation, error) {
+	return tax.CalculatePAYEForMonth(in, payrollMonth)
+}
+
+// CalculateCITForYear applies the general corporation tax rate for an income year.
+func CalculateCITForYear(taxableProfitCents int64, resident bool, incomeYear int) (*CITCalculation, error) {
+	return tax.CalculateCITForYear(taxableProfitCents, resident, incomeYear)
 }
 func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalc, error) {
 	return tax.CalculateImportDuties(in)

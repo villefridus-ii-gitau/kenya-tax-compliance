@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/taxhub"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
 )
 
 func TestAPIHostMountCalculateInvoiceReceiptAndSecurity(t *testing.T) {
@@ -95,6 +95,52 @@ func TestAPIHostMountCalculateInvoiceReceiptAndSecurity(t *testing.T) {
 	secSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/webhooks/kra/oscu", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when webhook secret not configured, got %d", rec.Code)
+	}
+}
+
+func TestDatedStatutoryCalculations(t *testing.T) {
+	hub, err := taxhub.NewMemoryHub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	srv := NewServer(hub)
+
+	for _, tt := range []struct {
+		name, body, field string
+		want              int64
+		status            int
+	}{
+		{"dated PAYE", `{"kind":"paye_for_month","payroll_month":"2026-02","paye":{"gross_salary_cents":15000000}}`, "nssf_employee_cents", 648_000, 200},
+		{"undated PAYE", `{"kind":"paye","paye":{"gross_salary_cents":15000000}}`, "nssf_employee_cents", 432_000, 200},
+		{"dated CIT", `{"kind":"cit_for_year","income_year":2026,"resident":false,"amount_cents":1000000}`, "tax_cents", 300_000, 200},
+		{"undated CIT", `{"kind":"cit","amount_cents":1000000}`, "tax_cents", 375_000, 200},
+		{"deposit excise", `{"kind":"betting_excise","betting_excise":{"activity":"horse_racing","transaction_date":"2026-07-01","deposit_cents":10000}}`, "excise_cents", 500, 200},
+		{"unsupported payroll month", `{"kind":"paye_for_month","payroll_month":"2027-02","paye":{"gross_salary_cents":15000000}}`, "", 0, 400},
+		{"missing payroll month", `{"kind":"paye_for_month","paye":{"gross_salary_cents":15000000}}`, "", 0, 400},
+		{"missing income year", `{"kind":"cit_for_year","resident":false,"amount_cents":1000000}`, "", 0, 400},
+		{"missing residency", `{"kind":"cit_for_year","income_year":2026,"amount_cents":1000000}`, "", 0, 400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/tax/statutory", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tt.status, rec.Body.String())
+			}
+			if tt.field == "" {
+				return
+			}
+			var amounts map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &amounts); err != nil {
+				t.Fatal(err)
+			}
+			var got int64
+			if err := json.Unmarshal(amounts[tt.field], &got); err != nil || got != tt.want {
+				t.Fatalf("%s = %d, want %d: %v", tt.field, got, tt.want, err)
+			}
+		})
 	}
 }
 

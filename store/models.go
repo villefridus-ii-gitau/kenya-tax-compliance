@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
 )
 
 // DocumentStatus represents the durable fiscal document lifecycle state.

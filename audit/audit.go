@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/redaction"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/redaction"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
 )
 
 // Event describes an auditable action.

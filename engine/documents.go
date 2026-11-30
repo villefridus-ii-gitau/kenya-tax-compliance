@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/receipt"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/internal/httpguard"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/receipt"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 var (

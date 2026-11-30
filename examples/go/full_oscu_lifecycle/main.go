@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"log"
 
-	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
+	ktc "github.com/mwangigitau/kenya-tax-compliance"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
 )
 
 func main() {

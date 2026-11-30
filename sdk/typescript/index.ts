@@ -112,6 +112,10 @@ export class KenyaTaxClient {
     return this.request("POST", "/v1/tax/calculate", opts);
   }
 
+  calculateStatutory(payload: Record<string, unknown>) {
+    return this.request("POST", "/v1/tax/statutory", payload);
+  }
+
   suggest(query: string) {
     if (!query.trim()) throw new Error("query is required");
     return this.request("GET", `/v1/tax/suggest?q=${encodeURIComponent(query)}`);

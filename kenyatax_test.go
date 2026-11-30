@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
+	ktc "github.com/mwangigitau/kenya-tax-compliance"
 )
 
 func TestRootFacadeAndQuickStart(t *testing.T) {

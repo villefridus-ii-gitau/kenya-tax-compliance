@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-pdf/fpdf"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
 )
 
 // RenderPDF generates an A4 KRA-compliant Tax Invoice / Credit Note / Receipt PDF

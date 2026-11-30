@@ -2,9 +2,10 @@ package main
 
 import (
 	"fmt"
+	"log"
 
-	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	ktc "github.com/mwangigitau/kenya-tax-compliance"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 func main() {
@@ -16,7 +17,10 @@ func main() {
 
 	wht, _ := ktc.CalculateWithholdingTax(1000000, tax.WHTManagementProfessional, true)
 	tot, _ := ktc.CalculateTurnoverTax(10000000)
-	paye, _ := ktc.CalculatePAYE(ktc.PAYEInput{GrossSalaryCents: 10000000})
+	paye, err := ktc.CalculatePAYEForMonth(ktc.PAYEInput{GrossSalaryCents: 10000000}, "2026-11")
+	if err != nil {
+		log.Fatal(err)
+	}
 	sept, _ := ktc.CalculateSEPT(10000000)
 	imp, _ := ktc.CalculateImportDuties(ktc.ImportDutyInput{CIFCents: 10000000, DutyRateBps: 2500})
 

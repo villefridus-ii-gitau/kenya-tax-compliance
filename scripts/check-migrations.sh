@@ -3,7 +3,11 @@
 # Down migrations are expected to drop objects and are not scanned.
 set -uo pipefail
 
-PATTERN='(DROP[[:space:]]+(TABLE|COLUMN|INDEX|SCHEMA|DATABASE)|TRUNCATE([[:space:]]+TABLE)?|DELETE[[:space:]]+FROM)'
+PATTERN='(^|[^[:alnum:]_])(DROP[[:space:]]+(TABLE|COLUMN|INDEX|SCHEMA|DATABASE)|TRUNCATE|DELETE[[:space:]]+FROM)([^[:alnum:]_]|$)'
+REVOKE='^[[:space:]]*REVOKE[[:space:]]+[^;]+;?[[:space:]]*$'
+TRUNCATE_TRIGGER='^[[:space:]]*(CREATE[[:space:]]+TRIGGER[[:space:]]+[^;]+[[:space:]]+)?(BEFORE|AFTER)[[:space:]]+TRUNCATE[[:space:]]+ON[[:space:]]+[^;]+;?[[:space:]]*$'
+RAISE_EXCEPTION="^[[:space:]]*RAISE[[:space:]]+EXCEPTION[[:space:]]+'([^']|'')*';?[[:space:]]*$"
+shopt -s nocasematch
 
 scan_dirs() {
   local found=0
@@ -13,11 +17,8 @@ scan_dirs() {
       text="${line#*:}"
       [[ "$text" == *"-- safe:"* ]] && continue
       [[ "$text" =~ ^[[:space:]]*-- ]] && continue
-      [[ "$text" =~ ^[[:space:]]*REVOKE[[:space:]] ]] && continue
-      # Trigger definitions that reject TRUNCATE are protective, not destructive.
-      [[ "$text" =~ (BEFORE|AFTER)[[:space:]]+TRUNCATE[[:space:]]+ON ]] && continue
-      [[ "$text" == *"no_truncate"* || "$text" == *"reject_mutation"* || "$text" == *"reject_"* ]] && continue
-      [[ "$text" == *"RAISE EXCEPTION"* || "$text" == *"cannot be truncated"* ]] && continue
+      # The exception applies to a complete line with a single protective statement.
+      [[ "$text" =~ $REVOKE || "$text" =~ $TRUNCATE_TRIGGER || "$text" =~ $RAISE_EXCEPTION ]] && continue
       printf '%s\n' "$line"
       found=1
     done < <(grep -nEi "$PATTERN" "$file" || true)
@@ -29,15 +30,26 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   printf 'CREATE TABLE a (id int);\n' > "$tmp/good.up.sql"
+  printf '%s\n' \
+    'CREATE TRIGGER reject_truncate BEFORE TRUNCATE ON a EXECUTE FUNCTION reject_mutation();' \
+    '  BEFORE TRUNCATE ON a' \
+    'ReVoKe TRUNCATE ON a FROM app;' \
+    "RAISE EXCEPTION 'Cannot TRUNCATE a';" >> "$tmp/good.up.sql"
   if ! scan_dirs "$tmp"; then
     echo "self-test failed: additive migration was rejected" >&2
     exit 1
   fi
-  printf 'DROP TABLE a;\n' > "$tmp/bad.up.sql"
-  if scan_dirs "$tmp"; then
-    echo "self-test failed: destructive migration was accepted" >&2
-    exit 1
-  fi
+  for statement in \
+    'DROP TABLE a;' \
+    'DROP TABLE reject_legacy;' \
+    'REVOKE TRUNCATE ON a FROM app; DROP TABLE a;' \
+    "RAISE EXCEPTION 'Cannot TRUNCATE a'; DELETE FROM a;"; do
+    printf '%s\n' "$statement" > "$tmp/bad.up.sql"
+    if scan_dirs "$tmp"; then
+      echo "self-test failed: destructive migration was accepted" >&2
+      exit 1
+    fi
+  done
   printf 'DROP TABLE a; -- safe: rebuilt in 0002\n' > "$tmp/bad.up.sql"
   if ! scan_dirs "$tmp"; then
     echo "self-test failed: annotated migration was rejected" >&2

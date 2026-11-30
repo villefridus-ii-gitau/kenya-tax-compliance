@@ -67,6 +67,10 @@ class KenyaTaxClient:
             "quantity": quantity,
         })
 
+    def calculate_statutory(self, payload: dict):
+        """Apply a statutory tax calculation using the API's kind and period fields."""
+        return self._request("POST", "/v1/tax/statutory", payload)
+
     def suggest(self, query: str):
         if not query or not query.strip():
             raise ValueError("query is required")

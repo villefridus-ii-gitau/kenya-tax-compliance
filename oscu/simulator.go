@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 // Simulator is a full, thread-safe local KRA eTIMS OSCU v2.0 simulator implementing

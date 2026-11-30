@@ -108,7 +108,7 @@ var taxGuides = []TaxGuideEntry{
 		LegalBasis:     "Income Tax Act; SHIF Act; Affordable Housing Act; Tax Laws (Amendment) Act 2024",
 		FilingDeadline: "9th day of the following month",
 		ETIMSRequired:  false,
-		Summary:        "The bundled estimate uses the KES 72,000 NSSF cap. NSSF Year 4 increased the cap to KES 108,000 from February 2026.",
+		Summary:        "Supply the payroll month to use the KES 72,000 Year 3 cap through January 2026 or the KES 108,000 Year 4 cap from February 2026.",
 		Examples:       []string{"Monthly salaried staff", "Executive payroll"},
 	},
 	{
@@ -120,7 +120,7 @@ var taxGuides = []TaxGuideEntry{
 		LegalBasis:     "Excise Duty Act, 2015",
 		FilingDeadline: "20th day of the following month",
 		ETIMSRequired:  true,
-		Summary:        "Use the applicable excise rate and tax base. The bundled betting and gaming presets use historical assumptions.",
+		Summary:        "Use the dated deposit calculation for betting and gaming. For other excisable items, supply the applicable rate or specific duty.",
 		Examples:       []string{"Mobile money transfer fees", "Airtime and data", "Alcoholic drinks"},
 	},
 	{
@@ -180,7 +180,7 @@ var taxGuides = []TaxGuideEntry{
 		LegalBasis:     "Income Tax Act",
 		FilingDeadline: "CIT: 6 months after financial year-end; CGT: upon transfer",
 		ETIMSRequired:  false,
-		Summary:        "The bundled non-resident CIT helper retains the older 37.5% branch rate. Repatriated income follows separate rules.",
+		Summary:        "Supply the income year for corporation tax. The permanent establishment rate is 37.5% through 2023 and 30% from 2024. Repatriated income follows separate rules.",
 		Examples:       []string{"Limited company annual return", "Sale of land or unlisted shares"},
 	},
 }

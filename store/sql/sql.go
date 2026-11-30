@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
 )
 
 // Dialect selects the SQL database engine.
@@ -107,7 +107,7 @@ func OpenContext(ctx context.Context, dsn string, opts Options) (*Store, error) 
 		driverName = "sqlite3"
 	}
 	if !hasDriver(driverName) {
-		return nil, fmt.Errorf("SQL driver %q is not registered (import _ \"github.com/kenya-tax-compliance/kenya-tax-compliance/store/sql/drivers\")", driverName)
+		return nil, fmt.Errorf("SQL driver %q is not registered (import _ \"github.com/mwangigitau/kenya-tax-compliance/store/sql/drivers\")", driverName)
 	}
 	db, err := stdsql.Open(driverName, dsn)
 	if err != nil {

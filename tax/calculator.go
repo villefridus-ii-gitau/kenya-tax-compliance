@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
 )
 
 // The package-level helpers only read this policy. DefaultPolicy continues to
@@ -93,6 +93,13 @@ func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
 	if p == nil {
 		p = defaultCalculatorPolicy
 	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.calculatePrice(input)
+}
+
+// calculatePrice reads the policy with its read lock held by the caller.
+func (p *Policy) calculatePrice(input PriceInput) (*LineCalculation, error) {
 	unitPrice := input.UnitPriceCents
 	if unitPrice == 0 && input.MajorPrice != 0 {
 		if math.IsNaN(input.MajorPrice) || input.MajorPrice < 0 || input.MajorPrice >= float64(math.MaxInt64)/100 {
@@ -142,7 +149,7 @@ func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
 		return nil, fmt.Errorf("invalid price mode %q", mode)
 	}
 
-	vatBps := p.VATRateBps(tt)
+	vatBps := p.vatRatesBps[tt]
 	if vatBps < 0 || input.ExciseBps < 0 || input.ExcisePerUnitCents < 0 {
 		return nil, errors.New("tax rates and specific duty must be non-negative")
 	}
@@ -180,9 +187,7 @@ func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
 
 	tourismBps := int64(0)
 	if input.TourismLevy {
-		p.mu.RLock()
 		tourismBps = p.tourismLevyBps
-		p.mu.RUnlock()
 	}
 
 	if mode == PriceExclusive {
@@ -255,15 +260,12 @@ func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
 
 	var whVATCents int64
 	if input.WithholdingVAT && tt == TaxStandard {
-		p.mu.RLock()
-		whBps := p.withholdingVATBps
-		p.mu.RUnlock()
-		whVATCents = money.ApplyBpsHalfUp(taxableCents, whBps)
+		whVATCents = money.ApplyBpsHalfUp(taxableCents, p.withholdingVATBps)
 	}
 
 	var whTaxCents int64
 	if input.WithholdingCategory != "" {
-		whtRes, err := p.CalculateWithholdingTax(taxableCents, input.WithholdingCategory, input.Resident)
+		whtRes, err := p.calculateWithholdingTax(taxableCents, input.WithholdingCategory, input.Resident)
 		if err != nil {
 			return nil, err
 		}
@@ -365,9 +367,13 @@ func (p *Policy) CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, erro
 		return nil, errors.New("payment cannot be negative")
 	}
 
+	// Use one policy revision for both the invoice header and every line.
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	initBucket := func(tt TaxType) TaxBucket {
 		info, _ := LookupTaxTypeInfo(tt)
-		bps := p.VATRateBps(tt)
+		bps := p.vatRatesBps[tt]
 		return TaxBucket{
 			TaxType:     tt,
 			Label:       info.SummaryLabel,
@@ -387,7 +393,7 @@ func (p *Policy) CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, erro
 	}
 
 	for i, lineIn := range input.Lines {
-		lc, err := p.CalculatePrice(lineIn)
+		lc, err := p.calculatePrice(lineIn)
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", i+1, err)
 		}
@@ -496,10 +502,18 @@ func CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bo
 
 // CalculateWithholdingTax computes Kenyan WHT using Policy rates.
 func (p *Policy) CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bool) (*WHTCalculation, error) {
+	if p == nil {
+		p = defaultCalculatorPolicy
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.calculateWithholdingTax(grossCents, category, resident)
+}
+
+func (p *Policy) calculateWithholdingTax(grossCents int64, category WHTCategory, resident bool) (*WHTCalculation, error) {
 	if grossCents < 0 {
 		return nil, errors.New("gross amount cannot be negative")
 	}
-	p.mu.RLock()
 	var bps int64
 	var ok bool
 	if resident {
@@ -507,7 +521,6 @@ func (p *Policy) CalculateWithholdingTax(grossCents int64, category WHTCategory,
 	} else {
 		bps, ok = p.whtNonResidentBps[category]
 	}
-	p.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("unknown Kenyan WHT category %q", category)
 	}
@@ -539,6 +552,9 @@ func CalculateWithholdingVAT(taxableCents int64) (*WHVATCalculation, error) {
 		return nil, errors.New("taxable amount cannot be negative")
 	}
 	totalVAT := money.ApplyBpsHalfUp(taxableCents, 1600)
+	if totalVAT > math.MaxInt64-taxableCents {
+		return nil, money.ErrOverflow
+	}
 	whVAT := money.ApplyBpsHalfUp(taxableCents, 200)
 	supVAT := totalVAT - whVAT
 	return &WHVATCalculation{
@@ -624,10 +640,14 @@ type ExciseCalculation struct {
 	TotalCents  int64  `json:"total_cents"`
 }
 
-// CalculateExciseDuty computes Kenyan Excise Duty and optional 16% VAT on (base + excise).
+// CalculateExciseDuty applies a supplied rate or a compatibility preset.
+// Use CalculateBettingGamingExcise for date-specific duty on customer deposits.
 func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 	if in.BaseCents < 0 {
 		return nil, errors.New("base amount cannot be negative")
+	}
+	if in.RateBps < 0 || in.SpecificPerUnit < 0 || in.Units < 0 {
+		return nil, errors.New("excise rate, specific duty, and units cannot be negative")
 	}
 	bps := in.RateBps
 	if bps == 0 && in.Preset != "" {
@@ -640,19 +660,25 @@ func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 			return nil, fmt.Errorf("unknown excise preset %q", in.Preset)
 		}
 	}
-	var excise int64
+	var (
+		excise int64
+		err    error
+	)
 	if in.SpecificPerUnit > 0 {
-		u := in.Units
-		if u <= 0 {
-			u = 1
-		}
-		excise = in.SpecificPerUnit * u
+		excise, err = money.MulDivHalfUpChecked(in.SpecificPerUnit, max(in.Units, 1), 1)
 	} else {
-		excise = money.ApplyBpsHalfUp(in.BaseCents, bps)
+		excise, err = money.MulDivHalfUpChecked(in.BaseCents, bps, 10000)
 	}
+	if err != nil || excise > math.MaxInt64-in.BaseCents {
+		return nil, money.ErrOverflow
+	}
+	baseWithExcise := in.BaseCents + excise
 	var vat int64
 	if in.IncludeVAT {
-		vat = money.ApplyBpsHalfUp(in.BaseCents+excise, 1600)
+		vat = money.ApplyBpsHalfUp(baseWithExcise, 1600)
+		if vat > math.MaxInt64-baseWithExcise {
+			return nil, money.ErrOverflow
+		}
 	}
 	return &ExciseCalculation{
 		Preset:      in.Preset,
@@ -660,7 +686,7 @@ func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 		RateBps:     bps,
 		ExciseCents: excise,
 		VATCents:    vat,
-		TotalCents:  in.BaseCents + excise + vat,
+		TotalCents:  baseWithExcise + vat,
 	}, nil
 }
 
@@ -757,22 +783,27 @@ type PAYECalculation struct {
 	TotalEmployerCostCents int64 `json:"total_employer_cost_cents"`
 }
 
-// CalculatePAYE computes monthly Kenyan PAYE, NSSF, SHIF (2.75%), and Affordable Housing Levy (1.5%).
+// CalculatePAYE estimates monthly payroll using the NSSF Year 3 earnings cap.
+// Use CalculatePAYEForMonth to select the cap by payroll month.
 func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
+	return calculatePAYE(in, nssfYear3UpperLimitCents)
+}
+
+func calculatePAYE(in PAYEInput, nssfUpperLimit int64) (*PAYECalculation, error) {
 	if in.GrossSalaryCents < 0 {
 		return nil, errors.New("gross salary cannot be negative")
 	}
+	if in.BenefitsCents < 0 || in.MortgageInterestCents < 0 || in.InsuranceReliefCents < 0 {
+		return nil, errors.New("benefits, mortgage interest, and relief cannot be negative")
+	}
+	if in.BenefitsCents > math.MaxInt64-in.GrossSalaryCents {
+		return nil, money.ErrOverflow
+	}
 	gross := in.GrossSalaryCents + in.BenefitsCents
 
-	// NSSF: 6% up to Tier II cap (KES 36,000 => max KES 2,160/mo; updated 2025/2026 Tier II 72,000 => 4,320/mo).
 	var nssf int64
 	if !in.ExemptNSSF {
-		nssfBase := gross
-		const tierIICap = 7200000 // KES 72,000
-		if nssfBase > tierIICap {
-			nssfBase = tierIICap
-		}
-		nssf = money.ApplyBpsHalfUp(nssfBase, 600)
+		nssf = money.ApplyBpsHalfUp(min(gross, nssfUpperLimit), 600)
 	}
 
 	// SHIF: 2.75% of gross (minimum KES 300), allowable deduction per Tax Laws Amendment Act 2024.
@@ -784,7 +815,11 @@ func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
 	// Affordable Housing Levy: 1.5% employee (allowable deduction) + 1.5% employer.
 	housing := money.ApplyBpsHalfUp(gross, 150)
 
-	allowable := nssf + shif + housing + in.MortgageInterestCents
+	statutoryDeductions := nssf + shif + housing
+	if in.MortgageInterestCents > math.MaxInt64-statutoryDeductions || gross > math.MaxInt64-nssf-housing {
+		return nil, money.ErrOverflow
+	}
+	allowable := statutoryDeductions + in.MortgageInterestCents
 	taxable := gross - allowable
 	if taxable < 0 {
 		taxable = 0
@@ -805,7 +840,7 @@ func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
 		{833300, 2500},
 		{46766700, 3000},
 		{30000000, 3250},
-		{1<<62 - 1, 3500},
+		{math.MaxInt64, 3500},
 	}
 	rem := taxable
 	var grossPAYE int64
@@ -822,11 +857,9 @@ func CalculatePAYE(in PAYEInput) (*PAYECalculation, error) {
 	}
 
 	personalRelief := int64(240000) // KES 2,400/mo
-	netPAYE := grossPAYE - personalRelief - in.InsuranceReliefCents
-	if netPAYE < 0 {
-		netPAYE = 0
-	}
-	totalDed := nssf + shif + housing + netPAYE
+	netPAYE := max(0, grossPAYE-personalRelief) - in.InsuranceReliefCents
+	netPAYE = max(0, netPAYE)
+	totalDed := statutoryDeductions + netPAYE
 	netPay := gross - totalDed
 	if netPay < 0 {
 		netPay = 0
@@ -878,6 +911,9 @@ func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalculation, error) {
 	if in.CIFCents < 0 {
 		return nil, errors.New("CIF value cannot be negative")
 	}
+	if in.DutyRateBps < 0 || in.ExciseRateBps < 0 || in.VATRateBps < 0 || in.IDFRateBps < 0 || in.RDLRateBps < 0 {
+		return nil, errors.New("import rates cannot be negative")
+	}
 	vatBps := in.VATRateBps
 	if vatBps == 0 {
 		vatBps = 1600
@@ -890,12 +926,27 @@ func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalculation, error) {
 	if rdlBps == 0 {
 		rdlBps = 200
 	}
-	duty := money.ApplyBpsHalfUp(in.CIFCents, in.DutyRateBps)
-	excise := money.ApplyBpsHalfUp(in.CIFCents+duty, in.ExciseRateBps)
-	importVAT := money.ApplyBpsHalfUp(in.CIFCents+duty+excise, vatBps)
-	idf := money.ApplyBpsHalfUp(in.CIFCents, idfBps)
-	rdl := money.ApplyBpsHalfUp(in.CIFCents, rdlBps)
-	totalTax := duty + excise + importVAT + idf + rdl
+	landedCost := in.CIFCents
+	duty, err := addImportCharge(&landedCost, in.CIFCents, in.DutyRateBps)
+	if err != nil {
+		return nil, err
+	}
+	excise, err := addImportCharge(&landedCost, landedCost, in.ExciseRateBps)
+	if err != nil {
+		return nil, err
+	}
+	importVAT, err := addImportCharge(&landedCost, landedCost, vatBps)
+	if err != nil {
+		return nil, err
+	}
+	idf, err := addImportCharge(&landedCost, in.CIFCents, idfBps)
+	if err != nil {
+		return nil, err
+	}
+	rdl, err := addImportCharge(&landedCost, in.CIFCents, rdlBps)
+	if err != nil {
+		return nil, err
+	}
 	return &ImportDutyCalculation{
 		CIFCents:        in.CIFCents,
 		ImportDutyCents: duty,
@@ -903,12 +954,22 @@ func CalculateImportDuties(in ImportDutyInput) (*ImportDutyCalculation, error) {
 		ImportVATCents:  importVAT,
 		IDFCents:        idf,
 		RDLCents:        rdl,
-		TotalTaxesCents: totalTax,
-		LandedCostCents: in.CIFCents + totalTax,
+		TotalTaxesCents: landedCost - in.CIFCents,
+		LandedCostCents: landedCost,
 	}, nil
 }
 
-// CalculateCIT computes Kenyan Corporate Income Tax (30% resident, 37.5% non-resident branch).
+func addImportCharge(total *int64, base, bps int64) (int64, error) {
+	charge, err := money.MulDivHalfUpChecked(base, bps, 10000)
+	if err != nil || charge > math.MaxInt64-*total {
+		return 0, money.ErrOverflow
+	}
+	*total += charge
+	return charge, nil
+}
+
+// CalculateCIT applies the compatibility rates of 30% for resident companies and
+// 37.5% for non-resident branches. Use CalculateCITForYear for a dated estimate.
 func CalculateCIT(taxableProfitCents int64, resident bool) int64 {
 	if taxableProfitCents <= 0 {
 		return 0

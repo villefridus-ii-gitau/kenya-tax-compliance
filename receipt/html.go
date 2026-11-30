@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"html/template"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
 )
 
 var htmlReceiptTmpl = template.Must(template.New("kra_receipt").Funcs(template.FuncMap{

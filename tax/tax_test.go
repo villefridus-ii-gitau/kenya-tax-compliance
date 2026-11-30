@@ -1,6 +1,52 @@
 package tax
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
+
+func TestInvoiceUsesOnePolicyDuringUpdates(t *testing.T) {
+	policy := DefaultPolicy()
+	input := InvoiceInput{Lines: make([]PriceInput, 96)}
+	for i := range input.Lines {
+		input.Lines[i] = PriceInput{
+			UnitPriceCents:      10_000,
+			TaxType:             TaxStandard,
+			WithholdingCategory: WHTManagementProfessional,
+			Resident:            true,
+		}
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				policy.SetVATRateBps(TaxStandard, 1600+int64(i%2)*200)
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	for range 64 {
+		invoice, err := policy.CalculateInvoice(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		headerRate := invoice.BucketB.RateBps
+		for i, line := range invoice.Lines {
+			if line.TaxRateBps != headerRate || line.TaxCents != headerRate {
+				t.Fatalf("line %d uses a different VAT rate from the invoice header", i+1)
+			}
+		}
+	}
+}
 
 func TestZohoCPaaSInvoiceMath(t *testing.T) {
 	// Attached Zoho PDF: 1.00 unit @ Rate 522.00 inclusive -> Taxable 450.00, VAT 72.00 (16%), Total 522.00

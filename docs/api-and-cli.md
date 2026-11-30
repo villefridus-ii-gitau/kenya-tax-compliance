@@ -31,3 +31,15 @@ Open `/api/tax/ui/` for the embedded Studio UI.
 - `POST /v1/webhooks/kra/oscu` accepts the HMAC-SHA256 hex digest in `X-KTC-Signature` or `X-KRA-Signature`, optionally prefixed with `sha256=`. The signed bytes are the complete request body.
 
 Query `GET /v1/routes` or run `kenya-tax-compliance routes` for the route registry.
+
+## Dated statutory calculations
+
+Send a JSON object to `POST /v1/tax/statutory`. Use the payroll month, income year, or Kenyan calendar date from the underlying record.
+
+| Calculation | JSON request |
+| --- | --- |
+| Resident cash-salary payroll | `{"kind":"paye_for_month","payroll_month":"2026-11","paye":{"gross_salary_cents":15000000}}` |
+| Corporation tax for a Kenyan permanent establishment | `{"kind":"cit_for_year","income_year":2026,"resident":false,"amount_cents":1000000}` |
+| Betting or gaming deposit excise | `{"kind":"betting_excise","betting_excise":{"activity":"horse_racing","transaction_date":"2026-07-01","deposit_cents":10000}}` |
+
+The dated kinds require the corresponding period, and `cit_for_year` requires an explicit `resident` value. The original `paye` and `cit` kinds retain their compatibility rates. For deposit excise, use `betting`, `gaming`, or `horse_racing` and pass the deposited amount in cents. [Supported periods and official sources](kenya-tax-guide.md#dated-statutory-calculations)

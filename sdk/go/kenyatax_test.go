@@ -2,12 +2,11 @@ package kenyataxsdk
 
 import (
 	"context"
-	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/api"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/taxhub"
+	"github.com/mwangigitau/kenya-tax-compliance/api"
+	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
 )
 
 func TestGoSDK(t *testing.T) {
@@ -35,6 +34,10 @@ func TestGoSDK(t *testing.T) {
 	if err != nil || len(sugs["suggestions"].([]any)) == 0 {
 		t.Fatalf("Suggest failed: %v", err)
 	}
-	// Avoid unused import warning
-	_ = http.StatusOK
+	statutory, err := c.CalculateStatutory(ctx, map[string]any{
+		"kind": "cit_for_year", "income_year": 2026, "resident": false, "amount_cents": 1_000_000,
+	})
+	if err != nil || statutory["tax_cents"] != float64(300_000) {
+		t.Fatalf("CalculateStatutory failed: %v, %+v", err, statutory)
+	}
 }

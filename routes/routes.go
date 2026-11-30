@@ -62,7 +62,7 @@ var registry = []RouteSpec{
 	{ID: "tax.suggest", Category: "tax", Method: "GET", Path: PathTaxSuggest, Description: "Suggest KRA VAT category (A-E), schedule, and levies for an item/service"},
 	{ID: "tax.guide", Category: "tax", Method: "GET", Path: PathTaxGuide, Description: "Get plain-English documentation for all Kenyan statutory taxes"},
 	{ID: "tax.schedules", Category: "tax", Method: "GET", Path: PathTaxSchedules, Description: "List VAT Exempt (A), Standard (B), Zero-Rated (C), Non-VAT (D), Reduced (E) items"},
-	{ID: "tax.statutory", Category: "tax", Method: "POST", Path: PathTaxStatutory, Description: "Compute WHT, WHVAT, TOT, MRI, Excise, Tourism Levy, SEPT, PAYE, or Import Duties"},
+	{ID: "tax.statutory", Category: "tax", Method: "POST", Path: PathTaxStatutory, Description: "Calculate statutory taxes, including dated payroll, corporation tax, and betting and gaming deposit excise"},
 	{ID: "fiscal.sellers", Category: "fiscal", Method: "POST", Path: PathSellers, Description: "Configure seller KRA PIN, branch, and device serial"},
 	{ID: "fiscal.init", Category: "fiscal", Method: "POST", Path: PathDeviceInit, Description: "Initialize OSCU device via /selectInitOsdcInfo"},
 	{ID: "fiscal.invoices", Category: "fiscal", Method: "GET/POST", Path: PathInvoices, Description: "Create or list KRA fiscal invoices; render /v1/invoices/{id}/receipt"},

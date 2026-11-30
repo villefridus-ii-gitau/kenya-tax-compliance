@@ -17,14 +17,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/receipt"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/routes"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/taxhub"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/ui"
+	"github.com/mwangigitau/kenya-tax-compliance/engine"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/receipt"
+	"github.com/mwangigitau/kenya-tax-compliance/routes"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
+	"github.com/mwangigitau/kenya-tax-compliance/ui"
 )
 
 const (
@@ -426,22 +426,26 @@ func (s *Server) handleTaxSchedules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Kind        string              `json:"kind"` // wht, whvat, tot, mri, excise, tourism, sept, paye, import, cit, cgt
-		AmountCents int64               `json:"amount_cents"`
-		WHTCategory tax.WHTCategory     `json:"wht_category"`
-		Resident    bool                `json:"resident"`
-		Excise      tax.ExciseInput     `json:"excise"`
-		IncludeVAT  bool                `json:"include_vat"`
-		PriceMode   tax.PriceMode       `json:"price_mode"`
-		PAYE        tax.PAYEInput       `json:"paye"`
-		Import      tax.ImportDutyInput `json:"import"`
+		Kind          string                       `json:"kind"`
+		AmountCents   int64                        `json:"amount_cents"`
+		WHTCategory   tax.WHTCategory              `json:"wht_category"`
+		Resident      *bool                        `json:"resident"`
+		IncomeYear    int                          `json:"income_year"`
+		Excise        tax.ExciseInput              `json:"excise"`
+		BettingExcise tax.BettingGamingExciseInput `json:"betting_excise"`
+		IncludeVAT    bool                         `json:"include_vat"`
+		PriceMode     tax.PriceMode                `json:"price_mode"`
+		PAYE          tax.PAYEInput                `json:"paye"`
+		PayrollMonth  string                       `json:"payroll_month"`
+		Import        tax.ImportDutyInput          `json:"import"`
 	}
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
+	resident := req.Resident != nil && *req.Resident
 	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
 	case "wht":
-		res, err := s.Hub.Policy.CalculateWithholdingTax(req.AmountCents, req.WHTCategory, req.Resident)
+		res, err := s.Hub.Policy.CalculateWithholdingTax(req.AmountCents, req.WHTCategory, resident)
 		writeResult(w, res, err)
 	case "whvat":
 		res, err := tax.CalculateWithholdingVAT(req.AmountCents)
@@ -455,6 +459,9 @@ func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 	case "excise":
 		res, err := tax.CalculateExciseDuty(req.Excise)
 		writeResult(w, res, err)
+	case "betting_excise":
+		res, err := tax.CalculateBettingGamingExcise(req.BettingExcise)
+		writeResult(w, res, err)
 	case "tourism":
 		res, err := tax.CalculateTourismLevy(req.AmountCents, req.IncludeVAT, req.PriceMode)
 		writeResult(w, res, err)
@@ -464,15 +471,25 @@ func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 	case "paye":
 		res, err := tax.CalculatePAYE(req.PAYE)
 		writeResult(w, res, err)
+	case "paye_for_month":
+		res, err := tax.CalculatePAYEForMonth(req.PAYE, req.PayrollMonth)
+		writeResult(w, res, err)
 	case "import":
 		res, err := tax.CalculateImportDuties(req.Import)
 		writeResult(w, res, err)
 	case "cit":
-		writeJSON(w, http.StatusOK, map[string]any{"tax_cents": tax.CalculateCIT(req.AmountCents, req.Resident)})
+		writeJSON(w, http.StatusOK, map[string]any{"tax_cents": tax.CalculateCIT(req.AmountCents, resident)})
+	case "cit_for_year":
+		if req.Resident == nil {
+			writeJSONError(w, http.StatusBadRequest, "resident is required for cit_for_year")
+			return
+		}
+		res, err := tax.CalculateCITForYear(req.AmountCents, resident, req.IncomeYear)
+		writeResult(w, res, err)
 	case "cgt":
 		writeJSON(w, http.StatusOK, map[string]any{"tax_cents": tax.CalculateCGT(req.AmountCents)})
 	default:
-		writeJSONError(w, http.StatusBadRequest, "unknown statutory tax kind (expected wht, whvat, tot, mri, excise, tourism, sept, paye, import, cit, cgt)")
+		writeJSONError(w, http.StatusBadRequest, "unknown statutory tax kind")
 	}
 }
 

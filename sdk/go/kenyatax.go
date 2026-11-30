@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
+	"github.com/mwangigitau/kenya-tax-compliance/internal/httpguard"
 )
 
 // Client talks to a running Kenya Tax Compliance HTTP server.
@@ -43,6 +43,11 @@ func NewClient(baseURL, authToken string) (*Client, error) {
 
 func (c *Client) Calculate(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	return c.doJSON(ctx, http.MethodPost, "/v1/tax/calculate", payload)
+}
+
+// CalculateStatutory sends a statutory tax calculation request.
+func (c *Client) CalculateStatutory(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/v1/tax/statutory", payload)
 }
 
 func (c *Client) Suggest(ctx context.Context, query string) (map[string]any, error) {

@@ -3,8 +3,8 @@ package kenyatax_test
 import (
 	"testing"
 
-	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+	ktc "github.com/mwangigitau/kenya-tax-compliance"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
 )
 
 func FuzzParseDecimalAndKRAPIN(f *testing.F) {

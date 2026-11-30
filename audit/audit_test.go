@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
 )
 
 func TestAuditChainAndRedactionAndConcurrency(t *testing.T) {

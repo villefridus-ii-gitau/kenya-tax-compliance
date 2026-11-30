@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/internal/httpguard"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/internal/httpguard"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 const (

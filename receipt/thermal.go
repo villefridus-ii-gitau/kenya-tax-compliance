@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/money"
+	"github.com/mwangigitau/kenya-tax-compliance/money"
 )
 
 // RenderThermalText formats a 48-column (80mm) or 32-column (58mm) plain-text thermal receipt.

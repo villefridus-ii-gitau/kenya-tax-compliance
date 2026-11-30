@@ -1,4 +1,4 @@
-module github.com/kenya-tax-compliance/kenya-tax-compliance
+module github.com/mwangigitau/kenya-tax-compliance
 
 go 1.26.0
 

@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/audit"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/engine"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/store"
-	sqlstore "github.com/kenya-tax-compliance/kenya-tax-compliance/store/sql"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/audit"
+	"github.com/mwangigitau/kenya-tax-compliance/engine"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/store"
+	sqlstore "github.com/mwangigitau/kenya-tax-compliance/store/sql"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 // Config configures a TaxHub instance.

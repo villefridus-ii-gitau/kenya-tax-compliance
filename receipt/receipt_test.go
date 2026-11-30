@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/oscu"
-	"github.com/kenya-tax-compliance/kenya-tax-compliance/tax"
+	"github.com/mwangigitau/kenya-tax-compliance/oscu"
+	"github.com/mwangigitau/kenya-tax-compliance/tax"
 )
 
 func sampleZohoReceipt() ReceiptData {

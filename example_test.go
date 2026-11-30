@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	ktc "github.com/kenya-tax-compliance/kenya-tax-compliance"
+	ktc "github.com/mwangigitau/kenya-tax-compliance"
 )
 
 func ExampleCalculateVAT() {
