@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-tax-compliance/internal/httpguard"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/httpguard"
 )
 
 // Client talks to a running Kenya Tax Compliance HTTP server.

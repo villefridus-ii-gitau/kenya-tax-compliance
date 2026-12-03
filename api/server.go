@@ -17,14 +17,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mwangigitau/kenya-tax-compliance/engine"
-	"github.com/mwangigitau/kenya-tax-compliance/oscu"
-	"github.com/mwangigitau/kenya-tax-compliance/receipt"
-	"github.com/mwangigitau/kenya-tax-compliance/routes"
-	"github.com/mwangigitau/kenya-tax-compliance/store"
-	"github.com/mwangigitau/kenya-tax-compliance/tax"
-	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
-	"github.com/mwangigitau/kenya-tax-compliance/ui"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/engine"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/receipt"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/routes"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/taxhub"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/ui"
 )
 
 const (

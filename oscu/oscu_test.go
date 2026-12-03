@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 )
 
 func TestAll21OSCUFlowsOverHTTP(t *testing.T) {

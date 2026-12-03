@@ -9,8 +9,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
-	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
 )
 
 // Environment selects the KRA OSCU target environment.

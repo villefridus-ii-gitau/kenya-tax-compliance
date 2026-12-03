@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mwangigitau/kenya-tax-compliance/oscu"
-	"github.com/mwangigitau/kenya-tax-compliance/receipt"
-	"github.com/mwangigitau/kenya-tax-compliance/store"
-	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/receipt"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
 )
 
 func TestEngineFullLifecycleReconciliationCreditNoteAndVAT3(t *testing.T) {

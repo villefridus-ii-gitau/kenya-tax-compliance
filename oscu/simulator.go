@@ -13,39 +13,39 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
-	"github.com/mwangigitau/kenya-tax-compliance/tax"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
 )
 
 // Simulator is a full, thread-safe local KRA eTIMS OSCU v2.0 simulator implementing
 // all 21 endpoints. It implements both Transport and http.Handler.
 type Simulator struct {
-	mu               sync.RWMutex
-	now              func() time.Time
-	sdcID            string
-	mrcNo            string
-	dvcID            string
-	cmcKey           string
-	requireCmcKey    bool
-	requireItemReg   bool
-	initialized      bool
-	lastSaleInvcNo   int64
-	lastSaleRcptNo   int64
-	totRcptNo        int64
-	lastPchsInvcNo   int64
-	branches         map[string]BranchRecord
-	customers        map[string]SaveBranchCustomerRequest
-	users            map[string]SaveBranchUserRequest
-	insurances       map[string]SaveBranchInsuranceRequest
-	items            map[string]SaveItemRequest
-	compositions     []SaveItemCompositionRequest
-	importItems      map[string]ImportItemRecord
-	sales            map[int64]SaveSaleRequest
-	saleResponses    map[int64]SaveSaleData
-	creditedByOrig   map[int64]int64
-	purchases        []InsertPurchaseRequest
-	stockMovements   []InsertStockIORequest
-	stockMaster      map[string]money.Qty
+	mu             sync.RWMutex
+	now            func() time.Time
+	sdcID          string
+	mrcNo          string
+	dvcID          string
+	cmcKey         string
+	requireCmcKey  bool
+	requireItemReg bool
+	initialized    bool
+	lastSaleInvcNo int64
+	lastSaleRcptNo int64
+	totRcptNo      int64
+	lastPchsInvcNo int64
+	branches       map[string]BranchRecord
+	customers      map[string]SaveBranchCustomerRequest
+	users          map[string]SaveBranchUserRequest
+	insurances     map[string]SaveBranchInsuranceRequest
+	items          map[string]SaveItemRequest
+	compositions   []SaveItemCompositionRequest
+	importItems    map[string]ImportItemRecord
+	sales          map[int64]SaveSaleRequest
+	saleResponses  map[int64]SaveSaleData
+	creditedByOrig map[int64]int64
+	purchases      []InsertPurchaseRequest
+	stockMovements []InsertStockIORequest
+	stockMaster    map[string]money.Qty
 
 	// Fault injection for testing
 	nextError              error

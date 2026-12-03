@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 )
 
 func TestStatutoryAmountsReportOverflow(t *testing.T) {

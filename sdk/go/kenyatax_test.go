@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/mwangigitau/kenya-tax-compliance/api"
-	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/api"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/taxhub"
 )
 
 func TestGoSDK(t *testing.T) {

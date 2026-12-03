@@ -2,14 +2,15 @@
 
 ## Go library
 
-The Go module path is `github.com/mwangigitau/kenya-tax-compliance`. Give the consuming environment Git access to the private repository and include the module path in `GOPRIVATE`. This keeps dependency lookups for this repository on authenticated Git.
+Install the Go module from the public GitHub repository.
 
 ```bash
-GOPRIVATE=github.com/mwangigitau/kenya-tax-compliance \
-  go get github.com/mwangigitau/kenya-tax-compliance@main
+go get github.com/villefridus-ii-gitau/kenya-tax-compliance@latest
 ```
 
-Pin the reviewed release tag or commit in production applications. Replace imports under `github.com/kenya-tax-compliance/kenya-tax-compliance` if you used the earlier checkout through a local module replacement.
+Pin a reviewed release tag or commit in production applications. When
+upgrading, update the imports and `go.mod` to the organization module path
+and remove any replacement for the previous path.
 
 Import the root package as `ktc`. Use integer cents when amounts originate in an accounting system.
 
@@ -53,7 +54,7 @@ Enable `AutoMigrate` on a migration process or the first startup, then use the s
 
 ## HTTP SDKs
 
-- **Go** imports `github.com/mwangigitau/kenya-tax-compliance/sdk/go`. Construct a client with `NewClient(baseURL, token)`. Set `UseJSONNumber` to preserve full 64-bit monetary integers in response maps.
+- **Go** imports `github.com/villefridus-ii-gitau/kenya-tax-compliance/sdk/go`. Construct a client with `NewClient(baseURL, token)`. Set `UseJSONNumber` to preserve full 64-bit monetary integers in response maps.
 - **Python** uses Python 3.9 or later. Run `python -m pip install ./sdk/python` from this checkout, then import `KenyaTaxClient` from `kenya_tax_compliance`.
 - **TypeScript** uses an ESM build and Node.js 22 or later. From `sdk/typescript`, run `npm ci` and `npm pack`. Install the resulting tarball in the consuming project and import `KenyaTaxClient` from `kenya-tax-compliance`. Amounts in JavaScript are limited to safe integers.
 

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mwangigitau/kenya-tax-compliance/engine"
-	"github.com/mwangigitau/kenya-tax-compliance/money"
-	"github.com/mwangigitau/kenya-tax-compliance/oscu"
-	"github.com/mwangigitau/kenya-tax-compliance/store"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/engine"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
 )
 
 // ConfigError aggregates all configuration issues in plain English so developers

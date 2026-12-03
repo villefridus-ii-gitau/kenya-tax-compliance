@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 
-	ktc "github.com/mwangigitau/kenya-tax-compliance"
-	_ "github.com/mwangigitau/kenya-tax-compliance/store/sql/drivers"
+	ktc "github.com/villefridus-ii-gitau/kenya-tax-compliance"
+	_ "github.com/villefridus-ii-gitau/kenya-tax-compliance/store/sql/drivers"
 )
 
 func main() {

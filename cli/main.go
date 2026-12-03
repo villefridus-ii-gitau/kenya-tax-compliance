@@ -19,13 +19,13 @@ import (
 	"syscall"
 	"time"
 
-	ktc "github.com/mwangigitau/kenya-tax-compliance"
-	"github.com/mwangigitau/kenya-tax-compliance/api"
-	"github.com/mwangigitau/kenya-tax-compliance/money"
-	"github.com/mwangigitau/kenya-tax-compliance/routes"
-	_ "github.com/mwangigitau/kenya-tax-compliance/store/sql/drivers"
-	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
-	"github.com/mwangigitau/kenya-tax-compliance/verify"
+	ktc "github.com/villefridus-ii-gitau/kenya-tax-compliance"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/api"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/routes"
+	_ "github.com/villefridus-ii-gitau/kenya-tax-compliance/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/taxhub"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/verify"
 )
 
 func main() {

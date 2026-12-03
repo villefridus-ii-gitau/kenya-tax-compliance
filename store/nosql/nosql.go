@@ -10,7 +10,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/mwangigitau/kenya-tax-compliance/store"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
 )
 
 // CollectionStore is a minimal document-collection interface. Get must return

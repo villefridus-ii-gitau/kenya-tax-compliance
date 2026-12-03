@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-tax-compliance/oscu"
-	"github.com/mwangigitau/kenya-tax-compliance/store"
-	"github.com/mwangigitau/kenya-tax-compliance/taxhub"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/taxhub"
 )
 
 func TestAPIHostMountCalculateInvoiceReceiptAndSecurity(t *testing.T) {

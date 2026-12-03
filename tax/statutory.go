@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 )
 
 // ErrUnsupportedTaxPeriod indicates that the requested period is outside a

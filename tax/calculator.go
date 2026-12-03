@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/mwangigitau/kenya-tax-compliance/money"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 )
 
 // The package-level helpers only read this policy. DefaultPolicy continues to
