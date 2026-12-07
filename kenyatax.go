@@ -161,6 +161,7 @@ var (
 	ErrInvalidWebhookSig    = engine.ErrInvalidWebhookSig
 	ErrNotFound             = store.ErrNotFound
 	ErrInvalidRequest       = engine.ErrInvalidRequest
+	ErrNilEngine            = engine.ErrNilEngine
 	ErrDisabled             = engine.ErrDisabled
 	ErrWebhookNotConfigured = engine.ErrWebhookNotConfigured
 	ErrCounterExhausted     = store.ErrCounterExhausted
@@ -215,7 +216,10 @@ func NormalizeEnvironment(raw string) (Environment, error) {
 	return oscu.NormalizeEnvironment(raw)
 }
 func NormalizeDialect(raw string) (Dialect, error) { return sqlstore.NormalizeDialect(raw) }
-func DefaultPolicy() *Policy                       { return tax.DefaultPolicy() }
+func NormalizeReceiptFormat(raw string) (string, error) {
+	return engine.NormalizeReceiptFormat(raw)
+}
+func DefaultPolicy() *Policy { return tax.DefaultPolicy() }
 func CalculatePrice(in PriceInput) (*LineCalculation, error) {
 	return tax.CalculatePrice(in)
 }

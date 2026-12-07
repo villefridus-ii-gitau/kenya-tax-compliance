@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/audit"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/httpguard"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
@@ -31,6 +33,7 @@ import (
 
 var (
 	ErrDisabled             = errors.New("fiscal engine is disabled")
+	ErrNilEngine            = errors.New("fiscal engine is not initialized")
 	ErrSellerNotConfigured  = errors.New("seller KRA PIN, branch, and device serial must be configured first")
 	ErrBlindRetry           = errors.New("cannot blindly retry a document with an unknown outcome; reconcile first")
 	ErrNotRetryable         = errors.New("only REJECTED documents can be retried")
@@ -137,11 +140,34 @@ func New(cfg Config) (*Engine, error) {
 	}, nil
 }
 
-// Policy returns the active tax policy.
-func (e *Engine) Policy() *tax.Policy { return e.policy }
+// Policy returns the active tax policy. Safe on a nil Engine.
+func (e *Engine) Policy() *tax.Policy {
+	if e == nil {
+		return nil
+	}
+	return e.policy
+}
 
-// OSCU returns the configured KRA OSCU transport.
-func (e *Engine) OSCU() oscu.Transport { return e.oscu }
+// OSCU returns the configured KRA OSCU transport. Safe on a nil Engine.
+func (e *Engine) OSCU() oscu.Transport {
+	if e == nil {
+		return nil
+	}
+	return e.oscu
+}
+
+// ready guards every exported entry point against a nil/zero Engine and a
+// nil context, both common host-application mistakes that would otherwise
+// panic deep inside a store or transport call.
+func (e *Engine) ready(ctx context.Context) (context.Context, error) {
+	if e == nil || e.store == nil || e.oscu == nil {
+		return ctx, ErrNilEngine
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return ctx, nil
+}
 
 func (e *Engine) tenantOrDefault(t string) string {
 	if strings.TrimSpace(t) == "" {
@@ -160,6 +186,10 @@ func (e *Engine) getSeller(ctx context.Context, tid string) (*store.SellerConfig
 
 // ConfigureSeller saves or updates a tenant's KRA taxpayer, branch, and device configuration.
 func (e *Engine) ConfigureSeller(ctx context.Context, s store.SellerConfig) (*store.SellerConfig, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	s.TenantID = e.tenantOrDefault(s.TenantID)
 	if err := store.ValidateTenantID(s.TenantID); err != nil {
 		return nil, invalidRequest(err)
@@ -176,6 +206,32 @@ func (e *Engine) ConfigureSeller(ctx context.Context, s store.SellerConfig) (*st
 	s.DeviceSerial = strings.TrimSpace(s.DeviceSerial)
 	if s.DeviceSerial == "" {
 		return nil, invalidRequest(errors.New("device_serial is required"))
+	}
+	s.LegalName = strings.TrimSpace(s.LegalName)
+	s.TradingName = strings.TrimSpace(s.TradingName)
+	s.Address = strings.TrimSpace(s.Address)
+	s.City = strings.TrimSpace(s.City)
+	s.PostalCode = strings.TrimSpace(s.PostalCode)
+	s.Phone = strings.TrimSpace(s.Phone)
+	s.Email = strings.TrimSpace(s.Email)
+	for field, value := range map[string]string{
+		"legal_name": s.LegalName, "trading_name": s.TradingName, "address": s.Address,
+		"city": s.City, "postal_code": s.PostalCode, "branch_name": s.BranchName,
+		"country": s.Country, "phone": s.Phone, "email": s.Email,
+	} {
+		if len(value) > 255 {
+			return nil, invalidRequest(fmt.Errorf("%s must be at most 255 bytes", field))
+		}
+	}
+	if s.Phone != "" {
+		phone, err := money.NormalizeKenyanPhone(s.Phone)
+		if err != nil {
+			return nil, invalidRequest(fmt.Errorf("phone: %w", err))
+		}
+		s.Phone = phone
+	}
+	if s.Email != "" && !strings.Contains(s.Email, "@") {
+		return nil, invalidRequest(errors.New("email must contain @"))
 	}
 	if len(s.BranchID) > 16 || len(s.DeviceSerial) > 96 ||
 		strings.ContainsAny(s.BranchID+s.DeviceSerial, "|\x00\r\n") {
@@ -230,6 +286,10 @@ type ReadinessReport struct {
 
 // Readiness returns current operational readiness for tenantID.
 func (e *Engine) Readiness(ctx context.Context, tenantID string) (*ReadinessReport, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	rep := &ReadinessReport{
 		TenantID:           tid,
@@ -268,6 +328,10 @@ func (e *Engine) Readiness(ctx context.Context, tenantID string) (*ReadinessRepo
 // InitializeDevice calls KRA /selectInitOsdcInfo and updates stored seller/SCU metadata
 // without ever persisting cmcKey.
 func (e *Engine) InitializeDevice(ctx context.Context, tenantID string) (*oscu.InitOsdcResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
@@ -337,6 +401,10 @@ type InvoiceResult struct {
 // CreateInvoice calculates all Kenyan taxes, allocates an immutable monotonic invoice number,
 // submits to KRA OSCU /saveTrnsSalesOsdc, validates SCU evidence, and returns the print-ready receipt.
 func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*InvoiceResult, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(req.TenantID)
 	req.TenantID = tid
 	if err := validateInvoiceIdentifiers(tid, req.IdempotencyKey, req.TraderInvoiceNo); err != nil {
@@ -373,6 +441,13 @@ func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*Invoic
 		}
 		req.Buyer.PIN = normPin
 	}
+	if strings.TrimSpace(req.Buyer.Phone) != "" {
+		phone, err := money.NormalizeKenyanPhone(req.Buyer.Phone)
+		if err != nil {
+			return nil, invalidRequest(fmt.Errorf("buyer phone: %w", err))
+		}
+		req.Buyer.Phone = phone
+	}
 
 	calc, err := e.policy.CalculateInvoice(tax.InvoiceInput{
 		Lines:            req.Lines,
@@ -393,9 +468,9 @@ func (e *Engine) CreateInvoice(ctx context.Context, req InvoiceRequest) (*Invoic
 	if trdNo == "" {
 		trdNo = fmt.Sprintf("INV-%s-%05d", money.FormatKRADate(e.now()), invcNo)
 	}
-	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
-	if currency == "" {
-		currency = "KES"
+	currency, err := money.NormalizeCurrencyCode(req.Currency)
+	if err != nil {
+		return nil, invalidRequest(fmt.Errorf("currency: %w", err))
 	}
 
 	now := e.now().UTC()
@@ -526,14 +601,19 @@ func (e *Engine) submitAndFinalize(ctx context.Context, doc *store.FiscalDocumen
 			"code":        doc.LastErrorCode,
 		},
 	})
+	var hookErr error
 	switch doc.Status {
 	case store.StatusAccepted:
 		if doc.DocumentType == store.DocCreditNote {
 			if e.hooks.OnCreditNoteAccepted != nil {
-				e.hooks.OnCreditNoteAccepted(ctx, doc, &finalReceipt)
+				hookErr = safeHook("OnCreditNoteAccepted", func() {
+					e.hooks.OnCreditNoteAccepted(ctx, doc, &finalReceipt)
+				})
 			}
 		} else if e.hooks.OnAccepted != nil {
-			e.hooks.OnAccepted(ctx, doc, &finalReceipt)
+			hookErr = safeHook("OnAccepted", func() {
+				e.hooks.OnAccepted(ctx, doc, &finalReceipt)
+			})
 		}
 		if webhookErr := e.dispatchOutboundWebhook(ctx, doc); webhookErr != nil {
 			_, deliveryAuditErr := e.audit.Record(persistCtx, audit.Event{
@@ -545,14 +625,18 @@ func (e *Engine) submitAndFinalize(ctx context.Context, doc *store.FiscalDocumen
 		}
 	case store.StatusRejected:
 		if e.hooks.OnRejected != nil {
-			e.hooks.OnRejected(ctx, doc, rejection)
+			hookErr = safeHook("OnRejected", func() {
+				e.hooks.OnRejected(ctx, doc, rejection)
+			})
 		}
 	case store.StatusReconciliationRequired:
 		if e.hooks.OnReconciliationRequired != nil {
-			e.hooks.OnReconciliationRequired(ctx, doc, doc.LastError)
+			hookErr = safeHook("OnReconciliationRequired", func() {
+				e.hooks.OnReconciliationRequired(ctx, doc, doc.LastError)
+			})
 		}
 	}
-	return &InvoiceResult{Document: doc, Calculation: calc, Receipt: &finalReceipt}, errors.Join(err, attemptErr, auditErr)
+	return &InvoiceResult{Document: doc, Calculation: calc, Receipt: &finalReceipt}, errors.Join(err, attemptErr, auditErr, hookErr)
 }
 
 // CreditNoteRequest issues a full or explicit-line partial Credit Note against an ACCEPTED invoice.
@@ -568,8 +652,15 @@ type CreditNoteRequest struct {
 
 // IssueCreditNote creates and submits a KRA Credit Note (rcptTyCd="R") linked to orgInvcNo.
 func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*InvoiceResult, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(req.TenantID)
 	req.TenantID = tid
+	if strings.TrimSpace(req.OriginalDocumentID) == "" {
+		return nil, invalidRequest(errors.New("original_document_id is required: a credit note must reference the accepted invoice it credits"))
+	}
 	if err := validateInvoiceIdentifiers(tid, req.IdempotencyKey, req.TraderInvoiceNo); err != nil {
 		return nil, invalidRequest(err)
 	}
@@ -692,11 +783,18 @@ func (e *Engine) IssueCreditNote(ctx context.Context, req CreditNoteRequest) (*I
 // RetryDocument resubmits a definitely REJECTED document using its frozen invoice number and payload.
 // Refuses RECONCILIATION_REQUIRED with ErrBlindRetry.
 func (e *Engine) RetryDocument(ctx context.Context, tenantID, docID string) (*InvoiceResult, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
+	if strings.TrimSpace(docID) == "" {
+		return nil, invalidRequest(errors.New("document_id is required"))
+	}
 	var res *InvoiceResult
 	var oscuReq oscu.SaveSaleRequest
 	seller, sellerErr := e.sellerForSubmission(ctx, tid)
-	err := e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
+	err = e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
 		doc, err := docs.GetDocument(ctx, tid, docID)
 		if err != nil {
 			return err
@@ -749,12 +847,23 @@ type ReconcileDecision struct {
 
 // ReconcileDocument resolves a RECONCILIATION_REQUIRED document safely.
 func (e *Engine) ReconcileDocument(ctx context.Context, dec ReconcileDecision) (*store.FiscalDocument, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(dec.TenantID)
+	if strings.TrimSpace(dec.DocumentID) == "" {
+		return nil, invalidRequest(errors.New("document_id is required"))
+	}
 	if strings.TrimSpace(dec.Reason) == "" {
 		return nil, invalidRequest(errors.New("reconciliation reason is required"))
 	}
+	decision, err := normalizeReconcileDecision(dec.Decision)
+	if err != nil {
+		return nil, invalidRequest(err)
+	}
 	var doc *store.FiscalDocument
-	err := e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
+	err = e.withFiscalDocuments(ctx, tid, func(docs store.FiscalDocuments) error {
 		var err error
 		doc, err = docs.GetDocument(ctx, tid, dec.DocumentID)
 		if err != nil {
@@ -770,8 +879,8 @@ func (e *Engine) ReconcileDocument(ctx context.Context, dec ReconcileDecision) (
 		default:
 			return ErrNotReconcilable
 		}
-		switch strings.ToUpper(strings.TrimSpace(dec.Decision)) {
-		case "NOT_SUBMITTED", "REJECTED":
+		switch decision {
+		case "NOT_SUBMITTED": // includes the "REJECTED" spelling
 			doc.Status = store.StatusRejected
 			doc.ReconcileRequired = false
 		case "OPERATOR_ACCEPTED":
@@ -795,7 +904,7 @@ func (e *Engine) ReconcileDocument(ctx context.Context, dec ReconcileDecision) (
 			doc.Status = store.StatusManualReview
 			doc.ReconcileRequired = true
 		default:
-			return invalidRequest(fmt.Errorf("unknown reconciliation decision %q", dec.Decision))
+			return invalidRequest(fmt.Errorf("unknown reconciliation decision %q", decision))
 		}
 		doc.ReconcileReason, doc.UpdatedAt = dec.Reason, now
 		if len(doc.ReceiptSnapshot) > 0 {
@@ -811,18 +920,116 @@ func (e *Engine) ReconcileDocument(ctx context.Context, dec ReconcileDecision) (
 	if err != nil {
 		return nil, err
 	}
+	actorID := strings.TrimSpace(dec.ActorID)
+	if actorID == "" {
+		actorID = "system"
+	}
 	_, err = e.audit.Record(ctx, audit.Event{
-		TenantID: tid, ActorID: dec.ActorID, Action: "fiscal.reconcile",
+		TenantID: tid, ActorID: actorID, Action: "fiscal.reconcile",
 		ResourceType: "fiscal_document", ResourceID: doc.ID,
-		Details: map[string]any{"decision": dec.Decision, "reason": dec.Reason, "status": doc.Status},
+		Details: map[string]any{"decision": decision, "reason": dec.Reason, "status": doc.Status},
 	})
 	return doc, err
+}
+
+// normalizeReconcileDecision resolves operator decision spellings
+// ("not submitted", "operator_accepted", "Accepted", "manual review")
+// to canonical decisions, with a suggestion for near misses.
+func normalizeReconcileDecision(raw string) (string, error) {
+	switch fuzzy.Key(raw) {
+	case "notsubmitted", "rejected", "notsent", "neversubmitted", "undelivered":
+		return "NOT_SUBMITTED", nil
+	case "operatoraccepted", "accepted", "operatoraccept", "manuallyaccepted", "confirmed":
+		return "OPERATOR_ACCEPTED", nil
+	case "unresolved", "manualreview", "review", "pending", "needsreview":
+		return "UNRESOLVED", nil
+	}
+	return "", fmt.Errorf("unknown reconciliation decision %q (expected NOT_SUBMITTED, OPERATOR_ACCEPTED, REJECTED, or UNRESOLVED)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"NOT_SUBMITTED", "OPERATOR_ACCEPTED", "REJECTED", "UNRESOLVED"}))
+}
+
+// NormalizeReceiptFormat resolves receipt format spellings to a canonical
+// format: json, pdf, html, thermal80, thermal58, escpos80, or escpos58.
+// Case, separators, and millimetre suffixes are forgiven ("Thermal-58",
+// "80mm", "ESC/POS", "htm").
+func NormalizeReceiptFormat(raw string) (string, error) {
+	switch fuzzy.Key(raw) {
+	case "", "json":
+		return "json", nil
+	case "pdf":
+		return "pdf", nil
+	case "html", "htm":
+		return "html", nil
+	case "thermal", "thermal80", "80mm", "thermal80mm", "text", "thermaltext":
+		return "thermal80", nil
+	case "thermal58", "58mm", "thermal58mm":
+		return "thermal58", nil
+	case "escpos", "escpos80", "80mmescpos", "escpos80mm":
+		return "escpos80", nil
+	case "escpos58", "58mmescpos", "escpos58mm":
+		return "escpos58", nil
+	}
+	return "", fmt.Errorf("unsupported receipt format %q (use json, pdf, html, thermal80, thermal58, escpos80, escpos58)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"json", "pdf", "html", "thermal80", "thermal58", "escpos80", "escpos58"}))
+}
+
+// normalizeLastReqDt accepts the timestamp shapes callers actually paste
+// (KRA compact digits, an 8-digit date, "2006-01-02 15:04:05", RFC 3339)
+// and returns KRA's YYYYMMDDHHMMSS in East Africa Time.
+func normalizeLastReqDt(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "20000101000000", nil
+	}
+	eat := money.EATLocation()
+	if len(s) == 14 {
+		if _, err := time.ParseInLocation("20060102150405", s, eat); err == nil {
+			return s, nil
+		}
+	}
+	if len(s) == 8 {
+		if t, err := time.ParseInLocation("20060102", s, eat); err == nil {
+			return t.Format("20060102150405"), nil
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, eat); err == nil {
+			return t.Format("20060102150405"), nil
+		}
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.In(eat).Format("20060102150405"), nil
+	}
+	return "", fmt.Errorf("last_req_dt %q is not a recognized date/time (expected YYYYMMDDHHMMSS or YYYYMMDD, YYYY-MM-DD[ HH:MM:SS], or RFC 3339, East Africa Time)", raw)
+}
+
+// safeHook runs a host callback; a panicking hook is reported as an error
+// on the (already persisted) fiscal result instead of crashing the caller.
+func safeHook(name string, fn func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s hook panicked: %v", name, r)
+		}
+	}()
+	fn()
+	return nil
 }
 
 // RenderReceipt renders a stored document in the requested format:
 // "json", "pdf", "html", "thermal80", "thermal58", "escpos80", "escpos58".
 func (e *Engine) RenderReceipt(ctx context.Context, tenantID, docID, format string) ([]byte, string, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, "", ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
+	if strings.TrimSpace(docID) == "" {
+		return nil, "", invalidRequest(errors.New("document_id is required"))
+	}
+	format, err = NormalizeReceiptFormat(format)
+	if err != nil {
+		return nil, "", invalidRequest(err)
+	}
 	doc, err := e.store.GetDocument(ctx, tid, docID)
 	if err != nil {
 		return nil, "", err
@@ -833,8 +1040,8 @@ func (e *Engine) RenderReceipt(ctx context.Context, tenantID, docID, format stri
 	}
 	applyDocumentEvidence(&rec, doc)
 
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", "json":
+	switch format {
+	case "json":
 		b, err := json.MarshalIndent(rec, "", "  ")
 		return b, "application/json", err
 	case "pdf":
@@ -843,21 +1050,20 @@ func (e *Engine) RenderReceipt(ctx context.Context, tenantID, docID, format stri
 	case "html":
 		h, err := receipt.RenderHTML(rec)
 		return []byte(h), "text/html; charset=utf-8", err
-	case "thermal", "thermal80":
+	case "thermal80":
 		t, err := receipt.RenderThermalText(rec, 48)
 		return []byte(t), "text/plain; charset=utf-8", err
 	case "thermal58":
 		t, err := receipt.RenderThermalText(rec, 32)
 		return []byte(t), "text/plain; charset=utf-8", err
-	case "escpos", "escpos80":
+	case "escpos80":
 		b, err := receipt.RenderESCPOS(rec, 48)
 		return b, "application/octet-stream", err
 	case "escpos58":
 		b, err := receipt.RenderESCPOS(rec, 32)
 		return b, "application/octet-stream", err
-	default:
-		return nil, "", invalidRequest(fmt.Errorf("unsupported receipt format %q (use json, pdf, html, thermal80, thermal58, escpos80, escpos58)", format))
 	}
+	return nil, "", invalidRequest(fmt.Errorf("unsupported receipt format %q", format))
 }
 
 // VATReturnReport summarizes iTax VAT3 figures for a tenant over a time range.
@@ -882,7 +1088,14 @@ type VATReturnReport struct {
 
 // VATReturnSummary computes iTax VAT3 output VAT (sales minus credit notes) and input VAT (purchases).
 func (e *Engine) VATReturnSummary(ctx context.Context, tenantID string, from, to *time.Time) (*VATReturnReport, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
+	if from != nil && to != nil && from.After(*to) {
+		return nil, invalidRequest(errors.New("from date must not be after to date"))
+	}
 	docs, err := e.store.ListDocuments(ctx, store.Filter{TenantID: tid, Status: store.StatusAccepted, From: from, To: to})
 	if err != nil {
 		return nil, err
@@ -931,6 +1144,10 @@ func (e *Engine) VATReturnSummary(ctx context.Context, tenantID string, from, to
 // ProcessInboundCallback verifies HMAC-SHA256 signature (fail-closed unless AllowUnauthenticatedInbound),
 // deduplicates replay events, and records an audit entry.
 func (e *Engine) ProcessInboundCallback(ctx context.Context, tenantID string, body []byte, signatureHeader string) error {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	if err := store.ValidateTenantID(tid); err != nil {
 		return invalidRequest(err)
@@ -966,14 +1183,27 @@ func (e *Engine) ProcessInboundCallback(ctx context.Context, tenantID string, bo
 }
 
 func verifyHMACSHA256(body []byte, secret, header string) bool {
-	sig := strings.TrimSpace(strings.TrimPrefix(header, "sha256="))
+	sig := strings.TrimSpace(header)
+	if len(sig) >= len("sha256=") && strings.EqualFold(sig[:len("sha256=")], "sha256=") {
+		sig = strings.TrimSpace(sig[len("sha256="):])
+	}
 	if sig == "" {
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(strings.ToLower(sig)), []byte(expected))
+	expected := mac.Sum(nil)
+	// Accept hex (any case) and the base64 shapes other webhook
+	// signers emit; compare raw MAC bytes in constant time.
+	if raw, err := hex.DecodeString(sig); err == nil {
+		return hmac.Equal(raw, expected)
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if raw, err := enc.DecodeString(sig); err == nil && hmac.Equal(raw, expected) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) dispatchOutboundWebhook(ctx context.Context, doc *store.FiscalDocument) error {
@@ -1018,6 +1248,10 @@ func (e *Engine) dispatchOutboundWebhook(ctx context.Context, doc *store.FiscalD
 // ---------------------------------------------------------------------------
 
 func (e *Engine) RegisterItem(ctx context.Context, tenantID string, req oscu.SaveItemRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
@@ -1062,6 +1296,10 @@ func (e *Engine) RegisterItem(ctx context.Context, tenantID string, req oscu.Sav
 }
 
 func (e *Engine) RecordPurchase(ctx context.Context, tenantID string, req oscu.InsertPurchaseRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
@@ -1096,6 +1334,10 @@ func (e *Engine) RecordPurchase(ctx context.Context, tenantID string, req oscu.I
 }
 
 func (e *Engine) RecordStockIO(ctx context.Context, tenantID string, req oscu.InsertStockIORequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
@@ -1129,18 +1371,20 @@ func (e *Engine) RecordStockIO(ctx context.Context, tenantID string, req oscu.In
 }
 
 func (e *Engine) lastReq(ctx context.Context, tenantID, lastReqDt string) (*oscu.LastReqRequest, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.getSeller(ctx, tid)
 	if err != nil {
 		return nil, err
 	}
-	lastReqDt = strings.TrimSpace(lastReqDt)
-	if lastReqDt == "" {
-		lastReqDt = "20000101000000"
+	normalized, err := normalizeLastReqDt(lastReqDt)
+	if err != nil {
+		return nil, invalidRequest(err)
 	}
-	if _, err := time.Parse("20060102150405", lastReqDt); err != nil {
-		return nil, invalidRequest(errors.New("last_req_dt must use YYYYMMDDHHMMSS East Africa Time"))
-	}
+	lastReqDt = normalized
 	return &oscu.LastReqRequest{TIN: seller.TIN, BranchID: seller.BranchID, LastReqDt: lastReqDt}, nil
 }
 
@@ -1177,6 +1421,10 @@ func (e *Engine) ListNotices(ctx context.Context, tenantID, lastReqDt string) (*
 }
 
 func (e *Engine) VerifyCustomerPIN(ctx context.Context, tenantID, customerPIN string) (*oscu.CustomerLookupResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	pin, err := money.NormalizeKRAPIN(customerPIN)
 	if err != nil {
 		return nil, invalidRequest(err)
@@ -1190,6 +1438,10 @@ func (e *Engine) VerifyCustomerPIN(ctx context.Context, tenantID, customerPIN st
 }
 
 func (e *Engine) SaveBranchCustomer(ctx context.Context, tenantID string, req oscu.SaveBranchCustomerRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
@@ -1200,6 +1452,10 @@ func (e *Engine) SaveBranchCustomer(ctx context.Context, tenantID string, req os
 }
 
 func (e *Engine) SaveBranchUser(ctx context.Context, tenantID string, req oscu.SaveBranchUserRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
@@ -1210,6 +1466,10 @@ func (e *Engine) SaveBranchUser(ctx context.Context, tenantID string, req oscu.S
 }
 
 func (e *Engine) SaveBranchInsurance(ctx context.Context, tenantID string, req oscu.SaveBranchInsuranceRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
@@ -1228,6 +1488,10 @@ func (e *Engine) ListItems(ctx context.Context, tenantID, lastReqDt string) (*os
 }
 
 func (e *Engine) SaveItemComposition(ctx context.Context, tenantID string, req oscu.SaveItemCompositionRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
@@ -1246,6 +1510,10 @@ func (e *Engine) ListImportItems(ctx context.Context, tenantID, lastReqDt string
 }
 
 func (e *Engine) UpdateImportItem(ctx context.Context, tenantID string, req oscu.UpdateImportItemRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
@@ -1264,6 +1532,10 @@ func (e *Engine) FetchSalesList(ctx context.Context, tenantID, lastReqDt string)
 }
 
 func (e *Engine) QuerySaleRecovery(ctx context.Context, invoiceNumber int64) (*oscu.QuerySaleResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	return e.oscu.QuerySaleRecovery(ctx, invoiceNumber)
 }
 
@@ -1284,6 +1556,10 @@ func (e *Engine) ListStockMovements(ctx context.Context, tenantID, lastReqDt str
 }
 
 func (e *Engine) SyncStockMaster(ctx context.Context, tenantID string, req oscu.SaveStockMasterRequest) (*oscu.BaseResponse, error) {
+	ctx, err := e.ready(ctx)
+	if err != nil {
+		return nil, ErrNilEngine
+	}
 	tid := e.tenantOrDefault(tenantID)
 	seller, err := e.store.GetSeller(ctx, tid)
 	if err != nil {
