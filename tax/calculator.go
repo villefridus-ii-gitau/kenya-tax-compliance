@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 )
 
@@ -21,16 +22,27 @@ const (
 	PriceInclusive PriceMode = "inclusive"
 )
 
-// NormalizePriceMode normalizes "exclusive"/"excl"/"net" and "inclusive"/"incl"/"gross".
+// NormalizePriceMode normalizes "exclusive"/"excl"/"net" and
+// "inclusive"/"incl"/"gross", case- and separator-insensitively, including
+// phrases such as "VAT inclusive" and "tax-exclusive". Empty means exclusive.
 func NormalizePriceMode(raw string) (PriceMode, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "exclusive", "excl", "ex", "net":
+	key := fuzzy.Key(raw)
+	switch {
+	case key == "":
 		return PriceExclusive, nil
-	case "inclusive", "incl", "inc", "gross":
+	case strings.Contains(key, "excl") || key == "ex" || key == "net" ||
+		strings.Contains(key, "withouttax") || strings.Contains(key, "withoutvat") ||
+		strings.HasPrefix(key, "before") || strings.HasSuffix(key, "exvat"):
+		return PriceExclusive, nil
+	case strings.Contains(key, "incl") || key == "inc" || key == "gross" ||
+		strings.Contains(key, "withtax") || strings.HasSuffix(key, "incvat"):
 		return PriceInclusive, nil
-	default:
-		return "", fmt.Errorf("unknown price mode %q (expected exclusive or inclusive)", raw)
 	}
+	if best, _, ok := fuzzy.Closest(key, []string{"exclusive", "inclusive"}, 2); ok {
+		return PriceMode(best), nil
+	}
+	return "", fmt.Errorf("unknown price mode %q (expected exclusive or inclusive)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"exclusive", "inclusive"}))
 }
 
 // PriceInput describes a single line item's pricing and applicable Kenyan taxes.
@@ -101,11 +113,17 @@ func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
 // calculatePrice reads the policy with its read lock held by the caller.
 func (p *Policy) calculatePrice(input PriceInput) (*LineCalculation, error) {
 	unitPrice := input.UnitPriceCents
-	if unitPrice == 0 && input.MajorPrice != 0 {
-		if math.IsNaN(input.MajorPrice) || input.MajorPrice < 0 || input.MajorPrice >= float64(math.MaxInt64)/100 {
+	if input.MajorPrice != 0 {
+		if math.IsNaN(input.MajorPrice) || math.IsInf(input.MajorPrice, 0) || input.MajorPrice < 0 || input.MajorPrice >= float64(math.MaxInt64)/100 {
 			return nil, errors.New("major price must be finite, non-negative, and representable in cents")
 		}
-		unitPrice = money.FromMajor(input.MajorPrice)
+		if unitPrice == 0 {
+			unitPrice = money.FromMajor(input.MajorPrice)
+		} else if converted := money.FromMajor(input.MajorPrice); converted != unitPrice {
+			// Both spellings of the same price were supplied but disagree:
+			// silently keeping one would misprice the line.
+			return nil, fmt.Errorf("unit_price_cents (%d) and major_price (%v, %d cents) disagree", unitPrice, input.MajorPrice, converted)
+		}
 	}
 	if unitPrice < 0 {
 		return nil, errors.New("unit price cannot be negative")
@@ -121,37 +139,48 @@ func (p *Policy) calculatePrice(input PriceInput) (*LineCalculation, error) {
 		} else {
 			qtyMilli = 1000
 		}
+	} else if input.Quantity != 0 {
+		if input.Quantity < 0 || input.Quantity > math.MaxInt64/1000 || input.Quantity*1000 != qtyMilli {
+			return nil, fmt.Errorf("quantity (%d) and quantity_milli (%d) disagree", input.Quantity, qtyMilli)
+		}
 	}
 	if qtyMilli <= 0 {
 		return nil, errors.New("quantity must be positive")
 	}
 
 	tt := input.TaxType
-	if tt == "" && input.TaxCategory != "" {
+	if tt != "" {
+		norm, err := NormalizeTaxType(string(tt))
+		if err != nil {
+			return nil, err
+		}
+		tt = norm
+	}
+	if input.TaxCategory != "" {
 		norm, err := NormalizeTaxType(input.TaxCategory)
 		if err != nil {
 			return nil, err
+		}
+		if tt != "" && norm != tt {
+			return nil, fmt.Errorf("tax_type (%q) and tax_category (%q) disagree", tt, norm)
 		}
 		tt = norm
 	}
 	if tt == "" {
 		tt = TaxStandard
 	}
-	if _, ok := LookupTaxTypeInfo(tt); !ok {
-		return nil, fmt.Errorf("invalid KRA tax type %q", tt)
-	}
 
-	mode := input.PriceMode
-	if mode == "" {
-		mode = PriceExclusive
-	}
-	if mode != PriceExclusive && mode != PriceInclusive {
-		return nil, fmt.Errorf("invalid price mode %q", mode)
+	mode, err := NormalizePriceMode(string(input.PriceMode))
+	if err != nil {
+		return nil, err
 	}
 
 	vatBps := p.vatRatesBps[tt]
 	if vatBps < 0 || input.ExciseBps < 0 || input.ExcisePerUnitCents < 0 {
 		return nil, errors.New("tax rates and specific duty must be non-negative")
+	}
+	if input.ExciseBps > 0 && input.ExcisePerUnitCents > 0 {
+		return nil, errors.New("excise_bps and excise_per_unit_cents cannot both be set; choose a rate or a specific duty")
 	}
 	pkgUnit := strings.TrimSpace(input.PackageUnit)
 	if pkgUnit == "" {
@@ -167,9 +196,20 @@ func (p *Policy) calculatePrice(input PriceInput) (*LineCalculation, error) {
 		return nil, err
 	}
 
+	if input.DiscountRateBps < 0 {
+		return nil, errors.New("discount rate cannot be negative")
+	}
+	if input.DiscountRateBps > 10000 {
+		return nil, errors.New("discount rate cannot exceed 100% (10000 bps)")
+	}
 	discountCents := input.DiscountCents
-	if discountCents == 0 && input.DiscountRateBps > 0 {
-		discountCents = money.ApplyBpsHalfUp(grossLine, input.DiscountRateBps)
+	if input.DiscountRateBps > 0 {
+		byRate := money.ApplyBpsHalfUp(grossLine, input.DiscountRateBps)
+		if discountCents == 0 {
+			discountCents = byRate
+		} else if byRate != discountCents {
+			return nil, fmt.Errorf("discount_cents (%d) and discount_rate_bps (%d, %d cents) disagree", discountCents, input.DiscountRateBps, byRate)
+		}
 	}
 	if discountCents < 0 || discountCents > grossLine {
 		return nil, errors.New("discount cannot be negative or exceed line supply")
@@ -484,6 +524,59 @@ const (
 	WHTTelecom                WHTCategory = "telecom"
 )
 
+var whtCategoryAliases = map[string]WHTCategory{
+	"managementprofessional": WHTManagementProfessional, "management": WHTManagementProfessional,
+	"professional": WHTManagementProfessional, "professionalfees": WHTManagementProfessional,
+	"managementfees": WHTManagementProfessional, "consultancy": WHTConsultancyAgency,
+	"consultancyagency": WHTConsultancyAgency, "agency": WHTConsultancyAgency, "consulting": WHTConsultancyAgency,
+	"contractual": WHTContractual, "contract": WHTContractual, "contractor": WHTContractual,
+	"dividends": WHTDividends, "dividend": WHTDividends,
+	"interest":  WHTInterest,
+	"royalties": WHTRoyalties, "royalty": WHTRoyalties,
+	"rentimmovable": WHTRentImmovable, "rent": WHTRentImmovable, "rental": WHTRentImmovable,
+	"propertyrent": WHTRentImmovable, "immovablerent": WHTRentImmovable,
+	"winnings": WHTWinnings, "winning": WHTWinnings, "prizes": WHTWinnings,
+	"digitalcontent": WHTDigitalContent, "contentcreation": WHTDigitalContent,
+	"salespromotion": WHTSalesPromotion, "promotion": WHTSalesPromotion, "promotional": WHTSalesPromotion,
+	"telecom": WHTTelecom, "telecoms": WHTTelecom, "telecommunication": WHTTelecom,
+	"telecommunications": WHTTelecom,
+}
+
+// NormalizeWHTCategory resolves WHT category names case- and
+// separator-insensitively ("Consultancy Agency", "consultancy_agency"),
+// including common abbreviations and unambiguous misspellings.
+func NormalizeWHTCategory(raw string) (WHTCategory, error) {
+	key := fuzzy.Key(raw)
+	if cat, ok := whtCategoryAliases[key]; ok {
+		return cat, nil
+	}
+	if len([]rune(key)) >= 5 {
+		maxDist := 1
+		if len([]rune(key)) >= 9 {
+			maxDist = 2
+		}
+		bestDist := maxDist + 1
+		var winners map[WHTCategory]bool
+		for k, cat := range whtCategoryAliases {
+			if len([]rune(k)) < 5 {
+				continue
+			}
+			if d := fuzzy.Levenshtein(key, k); d < bestDist {
+				bestDist, winners = d, map[WHTCategory]bool{cat: true}
+			} else if d == bestDist && winners != nil {
+				winners[cat] = true
+			}
+		}
+		if len(winners) == 1 {
+			for cat := range winners {
+				return cat, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown Kenyan WHT category %q (expected management_professional, consultancy_agency, contractual, dividends, interest, royalties, rent_immovable, winnings, digital_content, sales_promotion, or telecom)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"management_professional", "consultancy_agency", "contractual", "dividends", "interest", "royalties", "rent_immovable", "winnings", "digital_content", "sales_promotion", "telecom"}))
+}
+
 // WHTCalculation holds Withholding Tax results.
 type WHTCalculation struct {
 	Category        WHTCategory `json:"category"`
@@ -514,6 +607,17 @@ func (p *Policy) calculateWithholdingTax(grossCents int64, category WHTCategory,
 	if grossCents < 0 {
 		return nil, errors.New("gross amount cannot be negative")
 	}
+	canonical, err := NormalizeWHTCategory(string(category))
+	if err != nil {
+		// A policy may define custom categories beyond the statutory list.
+		if _, known := p.whtResidentBps[category]; !known {
+			if _, known = p.whtNonResidentBps[category]; !known {
+				return nil, err
+			}
+		}
+		canonical = category
+	}
+	category = canonical
 	var bps int64
 	var ok bool
 	if resident {
@@ -583,6 +687,9 @@ func CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
 
 // CalculateTurnoverTax computes Kenyan Turnover Tax using Policy rate.
 func (p *Policy) CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
+	if p == nil {
+		p = defaultCalculatorPolicy
+	}
 	if grossSalesCents < 0 {
 		return nil, errors.New("gross sales cannot be negative")
 	}
@@ -640,6 +747,47 @@ type ExciseCalculation struct {
 	TotalCents  int64  `json:"total_cents"`
 }
 
+var excisePresetAliases = map[string]struct {
+	name string
+	bps  int64
+}{
+	"telecom": {"telecom", 1500}, "telecoms": {"telecom", 1500}, "airtime": {"telecom", 1500},
+	"mobilemoney": {"telecom", 1500}, "mpesa": {"telecom", 1500}, "data": {"telecom", 1500},
+	"financialservices": {"financial_services", 2000}, "financial": {"financial_services", 2000},
+	"bankfees": {"financial_services", 2000}, "bankcharges": {"financial_services", 2000},
+	"betting": {"financial_services", 2000}, "gaming": {"financial_services", 2000},
+}
+
+// normalizeExcisePreset resolves preset names case- and separator-insensitively
+// ("Mobile Money", "mobile-money") plus unambiguous misspellings
+// ("telecoms", "financail_services").
+func normalizeExcisePreset(raw string) (name string, bps int64, err error) {
+	key := fuzzy.Key(raw)
+	if preset, ok := excisePresetAliases[key]; ok {
+		return preset.name, preset.bps, nil
+	}
+	type presetKey struct {
+		name string
+		bps  int64
+	}
+	bestDist := 3
+	var winners map[presetKey]bool
+	for k, preset := range excisePresetAliases {
+		if d := fuzzy.Levenshtein(key, k); d < bestDist {
+			bestDist, winners = d, map[presetKey]bool{{preset.name, preset.bps}: true}
+		} else if d == bestDist && winners != nil {
+			winners[presetKey{preset.name, preset.bps}] = true
+		}
+	}
+	if len(winners) == 1 {
+		for preset := range winners {
+			return preset.name, preset.bps, nil
+		}
+	}
+	return "", 0, fmt.Errorf("unknown excise preset %q (expected telecom, mobile_money, financial_services, bank_fees, or betting)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"telecom", "mobile_money", "financial_services", "bank_fees", "betting"}))
+}
+
 // CalculateExciseDuty applies a supplied rate or a compatibility preset.
 // Use CalculateBettingGamingExcise for date-specific duty on customer deposits.
 func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
@@ -649,15 +797,21 @@ func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 	if in.RateBps < 0 || in.SpecificPerUnit < 0 || in.Units < 0 {
 		return nil, errors.New("excise rate, specific duty, and units cannot be negative")
 	}
+	if in.SpecificPerUnit > 0 && (in.RateBps > 0 || strings.TrimSpace(in.Preset) != "") {
+		return nil, errors.New("specific_per_unit_cents cannot be combined with rate_bps/preset; choose a specific duty or a rate")
+	}
 	bps := in.RateBps
-	if bps == 0 && in.Preset != "" {
-		switch strings.ToLower(strings.TrimSpace(in.Preset)) {
-		case "telecom", "airtime", "mobile_money":
-			bps = 1500 // 15%
-		case "financial_services", "bank_fees", "betting", "gaming":
-			bps = 2000 // 20%
-		default:
-			return nil, fmt.Errorf("unknown excise preset %q", in.Preset)
+	presetName := strings.TrimSpace(in.Preset)
+	if presetName != "" {
+		name, presetBps, err := normalizeExcisePreset(in.Preset)
+		if err != nil {
+			return nil, err
+		}
+		presetName = name
+		if bps == 0 {
+			bps = presetBps
+		} else if bps != presetBps {
+			return nil, fmt.Errorf("rate_bps (%d) and excise preset %q (%d bps) disagree", bps, name, presetBps)
 		}
 	}
 	var (
@@ -681,7 +835,7 @@ func CalculateExciseDuty(in ExciseInput) (*ExciseCalculation, error) {
 		}
 	}
 	return &ExciseCalculation{
-		Preset:      in.Preset,
+		Preset:      presetName,
 		BaseCents:   in.BaseCents,
 		RateBps:     bps,
 		ExciseCents: excise,

@@ -52,10 +52,14 @@ func TestPAYEForMonthNSSFBoundary(t *testing.T) {
 	if err != nil || legacy.NSSFEmployeeCents != 432_000 {
 		t.Fatalf("legacy estimate changed: %+v, %v", legacy, err)
 	}
-	for _, month := range []string{"", "2025-01", "2026-2", "2026-13", "2027-02"} {
+	for _, month := range []string{"", "2025-01", "2026-13", "2027-02"} {
 		if _, err := CalculatePAYEForMonth(input, month); err == nil {
 			t.Errorf("expected unsupported month %q to fail", month)
 		}
+	}
+	// A single-digit month from a form/sheet input means the same month.
+	if got, err := CalculatePAYEForMonth(input, "2026-2"); err != nil || got.NSSFEmployeeCents != 648_000 {
+		t.Errorf("single-digit month 2026-2: got %+v, err=%v", got, err)
 	}
 }
 

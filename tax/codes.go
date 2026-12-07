@@ -7,6 +7,8 @@ package tax
 import (
 	"fmt"
 	"strings"
+
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 )
 
 // TaxType represents KRA eTIMS Code Class 04 (Taxation Type).
@@ -29,13 +31,13 @@ const (
 type PaymentType string
 
 const (
-	PaymentCash           PaymentType = "01"
-	PaymentCredit         PaymentType = "02"
-	PaymentCashAndCredit  PaymentType = "03"
-	PaymentBankCheck      PaymentType = "04"
-	PaymentCard           PaymentType = "05"
-	PaymentMobileMoney    PaymentType = "06"
-	PaymentOther          PaymentType = "07"
+	PaymentCash          PaymentType = "01"
+	PaymentCredit        PaymentType = "02"
+	PaymentCashAndCredit PaymentType = "03"
+	PaymentBankCheck     PaymentType = "04"
+	PaymentCard          PaymentType = "05"
+	PaymentMobileMoney   PaymentType = "06"
+	PaymentOther         PaymentType = "07"
 )
 
 // ReceiptType represents KRA eTIMS Code Class 37 (Receipt Type).
@@ -72,31 +74,31 @@ const (
 type RefundReasonCode string
 
 const (
-	RefundMissingQty       RefundReasonCode = "01"
-	RefundMissingData      RefundReasonCode = "02"
-	RefundDamaged          RefundReasonCode = "03"
-	RefundWasted           RefundReasonCode = "04"
-	RefundRawMatShortage   RefundReasonCode = "05"
-	RefundRefund           RefundReasonCode = "06"
-	RefundOther            RefundReasonCode = "07"
+	RefundMissingQty     RefundReasonCode = "01"
+	RefundMissingData    RefundReasonCode = "02"
+	RefundDamaged        RefundReasonCode = "03"
+	RefundWasted         RefundReasonCode = "04"
+	RefundRawMatShortage RefundReasonCode = "05"
+	RefundRefund         RefundReasonCode = "06"
+	RefundOther          RefundReasonCode = "07"
 )
 
 // StockIOType represents KRA eTIMS Code Class 12 (Stock In/Out Movement Type).
 type StockIOType string
 
 const (
-	StockInImport          StockIOType = "01"
-	StockInPurchase        StockIOType = "02"
-	StockInReturn          StockIOType = "03"
-	StockInMovement        StockIOType = "04"
-	StockInProcessing      StockIOType = "05"
-	StockInAdjustment      StockIOType = "06"
-	StockOutSale           StockIOType = "11"
-	StockOutReturn         StockIOType = "12"
-	StockOutMovement       StockIOType = "13"
-	StockOutProcessing     StockIOType = "14"
-	StockOutDiscarding     StockIOType = "15"
-	StockOutAdjustment     StockIOType = "16"
+	StockInImport      StockIOType = "01"
+	StockInPurchase    StockIOType = "02"
+	StockInReturn      StockIOType = "03"
+	StockInMovement    StockIOType = "04"
+	StockInProcessing  StockIOType = "05"
+	StockInAdjustment  StockIOType = "06"
+	StockOutSale       StockIOType = "11"
+	StockOutReturn     StockIOType = "12"
+	StockOutMovement   StockIOType = "13"
+	StockOutProcessing StockIOType = "14"
+	StockOutDiscarding StockIOType = "15"
+	StockOutAdjustment StockIOType = "16"
 )
 
 // ItemType represents KRA eTIMS Code Class 24 (Item Type).
@@ -182,10 +184,18 @@ var taxTypeCatalog = map[TaxType]TaxTypeInfo{
 	},
 }
 
-// LookupTaxTypeInfo returns metadata for a TaxType.
+// LookupTaxTypeInfo returns metadata for a TaxType. Letter case and common
+// aliases (e.g. "b", "standard") are resolved so values that arrive as
+// strings from JSON, forms, or config do not silently miss the catalog.
 func LookupTaxTypeInfo(t TaxType) (TaxTypeInfo, bool) {
-	info, ok := taxTypeCatalog[t]
-	return info, ok
+	if info, ok := taxTypeCatalog[t]; ok {
+		return info, ok
+	}
+	if norm, err := NormalizeTaxType(string(t)); err == nil {
+		info, ok := taxTypeCatalog[norm]
+		return info, ok
+	}
+	return TaxTypeInfo{}, false
 }
 
 // AllTaxTypes returns all five KRA OSCU TaxType definitions in canonical A-E order.
@@ -199,158 +209,219 @@ func AllTaxTypes() []TaxTypeInfo {
 	}
 }
 
-// NormalizeTaxType resolves KRA codes ("A".."E") and common human aliases
-// ("standard", "16%", "vat", "exempt", "zero-rated", "non-vat", "8%").
-func NormalizeTaxType(raw string) (TaxType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	s = strings.NewReplacer("-", "_", " ", "_").Replace(s)
-	switch s {
-	case "A", "EXEMPT", "A_EXEMPT", "VAT_EXEMPT", "EX", "A_EX":
-		return TaxExempt, nil
-	case "B", "STANDARD", "GENERAL", "16", "16%", "VAT", "B_STANDARD", "B_STANDARD_16", "GENERAL_RATE":
-		return TaxStandard, nil
-	case "C", "ZERO", "ZERO_RATED", "ZERORATED", "0%", "C_ZERO", "C_ZERO_RATED":
-		return TaxZeroRated, nil
-	case "D", "NON_VAT", "NONVAT", "OUT_OF_SCOPE", "D_NON_VAT", "D_SPECIAL":
-		return TaxNonVAT, nil
-	case "E", "REDUCED", "8", "8%", "E_REDUCED", "E_OTHER":
-		return TaxReduced, nil
-	default:
-		return "", fmt.Errorf("unknown KRA tax type %q (expected A=Exempt, B=16%% Standard, C=Zero-Rated, D=Non-VAT, E=8%%)", raw)
-	}
+// taxTypeAliases maps separator-insensitive keys to tax types. Matching is
+// case- and separator-insensitive, so "zero-rated", "Zero Rated", and
+// "ZERO_RATED" are equivalent. One-edit misspellings of unambiguous words
+// (e.g. "standart") resolve too; single letters are never guessed.
+var taxTypeAliases = map[string]TaxType{
+	"a": TaxExempt, "exempt": TaxExempt, "exempted": TaxExempt, "aexempt": TaxExempt,
+	"vatexempt": TaxExempt, "ex": TaxExempt, "aex": TaxExempt,
+	"b": TaxStandard, "standard": TaxStandard, "std": TaxStandard, "general": TaxStandard,
+	"generalrate": TaxStandard, "standardrate": TaxStandard, "standardvat": TaxStandard,
+	"vat": TaxStandard, "16": TaxStandard, "16percent": TaxStandard, "bstandard": TaxStandard,
+	"bstandard16": TaxStandard, "taxb": TaxStandard,
+	"c": TaxZeroRated, "zero": TaxZeroRated, "zerorated": TaxZeroRated, "0": TaxZeroRated,
+	"0percent": TaxZeroRated, "czero": TaxZeroRated, "czerorated": TaxZeroRated, "taxc": TaxZeroRated,
+	"d": TaxNonVAT, "nonvat": TaxNonVAT, "outofscope": TaxNonVAT, "dspecial": TaxNonVAT,
+	"dnonvat": TaxNonVAT, "taxd": TaxNonVAT, "notax": TaxNonVAT,
+	"e": TaxReduced, "reduced": TaxReduced, "reducedrate": TaxReduced, "8": TaxReduced,
+	"8percent": TaxReduced, "ereduced": TaxReduced, "eother": TaxReduced, "taxe": TaxReduced,
+	"specialrate": TaxReduced,
 }
 
-// NormalizePaymentType resolves KRA payment type codes and common aliases (e.g. "mpesa", "cash", "card").
-func NormalizePaymentType(raw string) (PaymentType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	s = strings.NewReplacer("-", "_", " ", "_").Replace(s)
-	switch s {
-	case "", "01", "CASH":
-		return PaymentCash, nil
-	case "02", "CREDIT", "INVOICE", "ON_ACCOUNT":
-		return PaymentCredit, nil
-	case "03", "CASH_CREDIT", "CASH/CREDIT", "SPLIT":
-		return PaymentCashAndCredit, nil
-	case "04", "CHEQUE", "CHECK", "BANK_CHECK":
-		return PaymentBankCheck, nil
-	case "05", "CARD", "DEBIT_CARD", "CREDIT_CARD", "PESALINK", "BANK_TRANSFER":
-		return PaymentCard, nil
-	case "06", "MPESA", "M_PESA", "MOBILE", "MOBILE_MONEY", "AIRTEL", "AIRTEL_MONEY":
-		return PaymentMobileMoney, nil
-	case "07", "OTHER":
-		return PaymentOther, nil
-	default:
-		return "", fmt.Errorf("unknown KRA payment type %q (expected 01..07 or cash/credit/cheque/card/mpesa/other)", raw)
+// NormalizeTaxType resolves KRA codes ("A".."E") and common human aliases
+// ("standard", "16%", "vat", "exempt", "zero-rated", "non-vat", "8%") in any
+// letter case, with any separators, plus unambiguous one-edit misspellings.
+func NormalizeTaxType(raw string) (TaxType, error) {
+	key := fuzzy.Key(raw)
+	if tt, ok := taxTypeAliases[key]; ok {
+		return tt, nil
 	}
+	if len([]rune(key)) >= 3 {
+		// Nearest alias wins; ties only fail when they map to *different*
+		// tax types ("exemptd" is one edit from both "exempt" and
+		// "exempted", but both mean A).
+		bestDist := 2
+		var winners map[TaxType]bool
+		for k, tt := range taxTypeAliases {
+			if len([]rune(k)) < 4 {
+				continue
+			}
+			if d := fuzzy.Levenshtein(key, k); d < bestDist {
+				bestDist, winners = d, map[TaxType]bool{tt: true}
+			} else if d == bestDist && winners != nil {
+				winners[tt] = true
+			}
+		}
+		if len(winners) == 1 {
+			for tt := range winners {
+				return tt, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown KRA tax type %q (expected A=Exempt, B=16%% Standard, C=Zero-Rated, D=Non-VAT, E=8%% reduced)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"A", "B", "C", "D", "E", "exempt", "standard", "zero-rated", "non-vat", "reduced"}))
+}
+
+var paymentTypeAliases = map[string]PaymentType{
+	"": PaymentCash, "01": PaymentCash, "cash": PaymentCash, "cashpayment": PaymentCash,
+	"02": PaymentCredit, "credit": PaymentCredit, "invoice": PaymentCredit, "onaccount": PaymentCredit,
+	"creditpurchase": PaymentCredit, "terms": PaymentCredit,
+	"03": PaymentCashAndCredit, "cashcredit": PaymentCashAndCredit, "split": PaymentCashAndCredit,
+	"partcashpartcredit": PaymentCashAndCredit,
+	"04":                 PaymentBankCheck, "cheque": PaymentBankCheck, "check": PaymentBankCheck,
+	"bankcheque": PaymentBankCheck, "bankcheck": PaymentBankCheck, "cheq": PaymentBankCheck,
+	"05": PaymentCard, "card": PaymentCard, "debitcard": PaymentCard, "creditcard": PaymentCard,
+	"pesalink": PaymentCard, "banktransfer": PaymentCard, "bank": PaymentCard, "eft": PaymentCard,
+	"06": PaymentMobileMoney, "mpesa": PaymentMobileMoney, "mobilemoney": PaymentMobileMoney,
+	"mobile": PaymentMobileMoney, "airtel": PaymentMobileMoney, "airtelmoney": PaymentMobileMoney,
+	"07": PaymentOther, "other": PaymentOther, "otherpayment": PaymentOther,
+}
+
+// NormalizePaymentType resolves KRA payment type codes and common aliases
+// (e.g. "mpesa", "M-Pesa", "mobile money", "cheque", "card") in any case,
+// plus unambiguous one-edit misspellings of word aliases.
+func NormalizePaymentType(raw string) (PaymentType, error) {
+	key := fuzzy.Key(raw)
+	if pt, ok := paymentTypeAliases[key]; ok {
+		return pt, nil
+	}
+	if len([]rune(key)) >= 4 {
+		bestDist := 2
+		var winners map[PaymentType]bool
+		for k, pt := range paymentTypeAliases {
+			if len([]rune(k)) < 4 {
+				continue
+			}
+			if d := fuzzy.Levenshtein(key, k); d < bestDist {
+				bestDist, winners = d, map[PaymentType]bool{pt: true}
+			} else if d == bestDist && winners != nil {
+				winners[pt] = true
+			}
+		}
+		if len(winners) == 1 {
+			for pt := range winners {
+				return pt, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown KRA payment type %q (expected 01..07 or cash/credit/cheque/card/mpesa/other)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"cash", "credit", "cheque", "card", "mpesa", "mobile money", "other"}))
 }
 
 // NormalizeReceiptType resolves KRA receipt type codes ("S"=Sale, "R"=Refund/Credit Note).
 func NormalizeReceiptType(raw string) (ReceiptType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "", "S", "SALE", "INVOICE", "TAX_INVOICE":
+	switch fuzzy.Key(raw) {
+	case "", "s", "sale", "invoice", "taxinvoice", "normal":
 		return ReceiptSale, nil
-	case "R", "C", "REFUND", "CREDIT", "CREDIT_NOTE":
+	case "r", "c", "refund", "credit", "creditnote", "return", "salesreturn":
 		return ReceiptCreditNote, nil
 	default:
-		return "", fmt.Errorf("unknown KRA receipt type %q (expected S=Sale or R=Credit Note)", raw)
+		return "", fmt.Errorf("unknown KRA receipt type %q (expected S=Sale or R=Credit Note)%s", raw, fuzzy.DidYouMean(raw, []string{"S", "R", "sale", "credit note"}))
 	}
 }
 
 // NormalizeSalesType resolves KRA sales type codes ("N", "C", "T", "P").
 func NormalizeSalesType(raw string) (SalesType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "", "N", "NORMAL":
+	switch fuzzy.Key(raw) {
+	case "", "n", "normal":
 		return SalesNormal, nil
-	case "C", "COPY":
+	case "c", "copy":
 		return SalesCopy, nil
-	case "T", "TRAINING":
+	case "t", "training":
 		return SalesTraining, nil
-	case "P", "PROFORMA":
+	case "p", "proforma", "proinvoice":
 		return SalesProforma, nil
 	default:
-		return "", fmt.Errorf("unknown KRA sales type %q (expected N, C, T, or P)", raw)
+		return "", fmt.Errorf("unknown KRA sales type %q (expected N=Normal, C=Copy, T=Training, or P=Proforma)%s", raw, fuzzy.DidYouMean(raw, []string{"normal", "copy", "training", "proforma"}))
 	}
 }
 
 // NormalizeSalesStatus resolves KRA sales status codes ("01".."06").
 func NormalizeSalesStatus(raw string) (SalesStatus, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "01", "WAIT", "PENDING":
+	switch fuzzy.Key(raw) {
+	case "01", "wait", "pending", "waitforapproval", "waitingapproval":
 		return SalesStatusWaitApprove, nil
-	case "", "02", "APPROVED", "CONFIRMED":
+	case "", "02", "approved", "confirmed", "accepted":
 		return SalesStatusApproved, nil
-	case "03", "CANCEL_REQ":
+	case "03", "cancelreq", "cancelrequest", "cancelrequested", "cancellationrequested":
 		return SalesStatusCancelReq, nil
-	case "04", "CANCELED", "CANCELLED":
+	case "04", "canceled", "cancelled", "void", "voided":
 		return SalesStatusCanceled, nil
-	case "05", "CREDIT", "CREDIT_NOTE":
+	case "05", "credit", "creditnote", "credited":
 		return SalesStatusCreditNote, nil
-	case "06", "TRANSFERRED":
+	case "06", "transferred":
 		return SalesStatusTransferred, nil
 	default:
-		return "", fmt.Errorf("unknown KRA sales status %q (expected 01..06)", raw)
+		return "", fmt.Errorf("unknown KRA sales status %q (expected 01..06)%s", raw, fuzzy.DidYouMean(raw, []string{"pending", "approved", "cancelled", "credit note", "transferred"}))
 	}
 }
 
 // NormalizeRefundReason resolves KRA refund reason codes ("01".."07").
 func NormalizeRefundReason(raw string) (RefundReasonCode, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "01", "MISSING_QTY", "MISSING_QUANTITY":
+	switch fuzzy.Key(raw) {
+	case "01", "missingqty", "missingquantity":
 		return RefundMissingQty, nil
-	case "02", "MISSING_DATA":
+	case "02", "missingdata", "incorrectdata", "wrongdata":
 		return RefundMissingData, nil
-	case "03", "DAMAGED":
+	case "03", "damaged", "damage":
 		return RefundDamaged, nil
-	case "04", "WASTED":
+	case "04", "wasted", "spoiled", "expired":
 		return RefundWasted, nil
-	case "05", "RAW_MATERIAL_SHORTAGE":
+	case "05", "rawmaterialshortage", "rawmatshortage", "shortage":
 		return RefundRawMatShortage, nil
-	case "", "06", "REFUND", "RETURN":
+	case "", "06", "refund", "return", "returned":
 		return RefundRefund, nil
-	case "07", "OTHER":
+	case "07", "other":
 		return RefundOther, nil
 	default:
-		return "", fmt.Errorf("unknown KRA refund reason %q (expected 01..07)", raw)
+		return "", fmt.Errorf("unknown KRA refund reason %q (expected 01..07)%s", raw, fuzzy.DidYouMean(raw, []string{"missing quantity", "missing data", "damaged", "wasted", "refund", "other"}))
 	}
 }
 
 // NormalizeStockIOType resolves KRA stock movement codes ("01".."06", "11".."16").
 func NormalizeStockIOType(raw string) (StockIOType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "01", "02", "03", "04", "05", "06", "11", "12", "13", "14", "15", "16":
-		return StockIOType(s), nil
-	case "IMPORT":
+	switch fuzzy.Key(raw) {
+	case "01", "import", "stockinimport":
 		return StockInImport, nil
-	case "PURCHASE":
+	case "02", "purchase", "stockinpurchase":
 		return StockInPurchase, nil
-	case "SALE":
-		return StockOutSale, nil
-	case "ADJUST_IN":
+	case "03", "returnin", "customerreturn", "stockinreturn":
+		return StockInReturn, nil
+	case "04", "movementin", "stockmovementin", "transferin":
+		return StockInMovement, nil
+	case "05", "processingin", "stockinprocessing":
+		return StockInProcessing, nil
+	case "06", "adjustin", "adjustmentin", "stockinadjustment":
 		return StockInAdjustment, nil
-	case "ADJUST_OUT":
+	case "11", "sale", "stockoutsale":
+		return StockOutSale, nil
+	case "12", "returnout", "supplierreturn", "stockoutreturn":
+		return StockOutReturn, nil
+	case "13", "movementout", "stockmovementout", "transferout":
+		return StockOutMovement, nil
+	case "14", "processingout", "stockoutprocessing":
+		return StockOutProcessing, nil
+	case "15", "discarding", "discard", "writeoff":
+		return StockOutDiscarding, nil
+	case "16", "adjustout", "adjustmentout", "stockoutadjustment":
 		return StockOutAdjustment, nil
 	default:
-		return "", fmt.Errorf("unknown KRA stock IO type %q", raw)
+		return "", fmt.Errorf("unknown KRA stock IO type %q (expected 01..06 in, 11..16 out)%s", raw, fuzzy.DidYouMean(raw, []string{"import", "purchase", "sale", "adjustment in", "adjustment out"}))
 	}
 }
 
 // NormalizeItemType resolves KRA item type codes ("1", "2", "3").
 func NormalizeItemType(raw string) (ItemType, error) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	switch s {
-	case "1", "01", "RAW", "RAW_MATERIAL":
+	switch fuzzy.Key(raw) {
+	case "1", "01", "raw", "rawmaterial":
 		return ItemTypeRawMaterial, nil
-	case "", "2", "02", "FINISHED", "PRODUCT", "GOODS":
+	case "", "2", "02", "finished", "finishedproduct", "finishedgoods", "product", "goods":
 		return ItemTypeFinishedProduct, nil
-	case "3", "03", "SERVICE":
+	case "3", "03", "service", "services":
 		return ItemTypeService, nil
 	default:
-		return "", fmt.Errorf("unknown KRA item type %q (expected 1=Raw Material, 2=Finished Product, 3=Service)", raw)
+		return "", fmt.Errorf("unknown KRA item type %q (expected 1=Raw Material, 2=Finished Product, 3=Service)%s", raw, fuzzy.DidYouMean(raw, []string{"raw material", "finished product", "service"}))
 	}
 }
 

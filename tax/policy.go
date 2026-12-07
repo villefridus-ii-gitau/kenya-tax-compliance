@@ -115,9 +115,13 @@ func (p *Policy) Clone() *Policy {
 }
 
 // VATRateBps returns the configured rate in basis points for a TaxType.
+// Aliases such as "standard" or "b" resolve to the canonical tax type.
 func (p *Policy) VATRateBps(t TaxType) int64 {
 	if p == nil {
 		return DefaultPolicy().VATRateBps(t)
+	}
+	if norm, err := NormalizeTaxType(string(t)); err == nil {
+		t = norm
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -125,34 +129,70 @@ func (p *Policy) VATRateBps(t TaxType) int64 {
 }
 
 // SetVATRateBps overrides the VAT rate in basis points for a TaxType.
+// It is safe on a zero Policy (maps are initialized lazily); a nil Policy
+// or a negative rate is ignored rather than corrupting later calculations.
 func (p *Policy) SetVATRateBps(t TaxType, bps int64) {
+	if p == nil || bps < 0 {
+		return
+	}
+	if norm, err := NormalizeTaxType(string(t)); err == nil {
+		t = norm
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.vatRatesBps == nil {
+		p.vatRatesBps = map[TaxType]int64{}
+	}
 	p.vatRatesBps[t] = bps
 }
 
 // SetTurnoverTaxRateBps overrides the Turnover Tax rate in basis points.
+// A nil Policy or a negative rate is ignored.
 func (p *Policy) SetTurnoverTaxRateBps(bps int64) {
+	if p == nil || bps < 0 {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.turnoverTaxBps = bps
 }
 
 // SetWithholdingRate overrides a WHT rate in basis points for resident or non-resident payees.
+// Category aliases and misspellings resolve to the canonical category.
+// A nil Policy or a negative rate is ignored.
 func (p *Policy) SetWithholdingRate(cat WHTCategory, resident bool, bps int64) {
+	if p == nil || bps < 0 {
+		return
+	}
+	if norm, err := NormalizeWHTCategory(string(cat)); err == nil {
+		cat = norm
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if resident {
+		if p.whtResidentBps == nil {
+			p.whtResidentBps = map[WHTCategory]int64{}
+		}
 		p.whtResidentBps[cat] = bps
 	} else {
+		if p.whtNonResidentBps == nil {
+			p.whtNonResidentBps = map[WHTCategory]int64{}
+		}
 		p.whtNonResidentBps[cat] = bps
 	}
 }
 
 // SetCustomLevy registers or updates a named custom levy rate in basis points.
+// A nil Policy, an empty name, or a negative rate is ignored.
 func (p *Policy) SetCustomLevy(name string, bps int64) {
+	if p == nil || bps < 0 || name == "" {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.customLeviesBps == nil {
+		p.customLeviesBps = map[string]int64{}
+	}
 	p.customLeviesBps[name] = bps
 }
 

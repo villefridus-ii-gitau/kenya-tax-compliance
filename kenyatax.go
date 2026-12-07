@@ -160,6 +160,13 @@ var (
 	ErrDeviceNotInitialized = engine.ErrDeviceNotInitialized
 	ErrInvalidWebhookSig    = engine.ErrInvalidWebhookSig
 	ErrNotFound             = store.ErrNotFound
+	ErrInvalidRequest       = engine.ErrInvalidRequest
+	ErrDisabled             = engine.ErrDisabled
+	ErrWebhookNotConfigured = engine.ErrWebhookNotConfigured
+	ErrCounterExhausted     = store.ErrCounterExhausted
+	ErrOverflow             = money.ErrOverflow
+	ErrInvalidDecimal       = money.ErrInvalidDecimal
+	ErrInvalidCurrency      = money.ErrInvalidCurrency
 )
 
 const (
@@ -196,7 +203,15 @@ func ValidateKRAPIN(pin string) error              { return money.ValidateKRAPIN
 func NormalizeKRAPIN(pin string) (string, error)   { return money.NormalizeKRAPIN(pin) }
 func NormalizePhone(raw string) (string, error)    { return money.NormalizeKenyanPhone(raw) }
 func NormalizeTaxType(raw string) (TaxType, error) { return tax.NormalizeTaxType(raw) }
-func DefaultPolicy() *Policy                       { return tax.DefaultPolicy() }
+func NormalizePaymentType(raw string) (PaymentType, error) {
+	return tax.NormalizePaymentType(raw)
+}
+func NormalizePriceMode(raw string) (PriceMode, error) { return tax.NormalizePriceMode(raw) }
+func NormalizeWHTCategory(raw string) (WHTCategory, error) {
+	return tax.NormalizeWHTCategory(raw)
+}
+func NormalizeCurrencyCode(raw string) (string, error) { return money.NormalizeCurrencyCode(raw) }
+func DefaultPolicy() *Policy                           { return tax.DefaultPolicy() }
 func CalculatePrice(in PriceInput) (*LineCalculation, error) {
 	return tax.CalculatePrice(in)
 }

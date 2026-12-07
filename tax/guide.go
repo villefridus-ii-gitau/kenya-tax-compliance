@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 )
 
 // TaxGuideEntry documents a Kenyan statutory tax head in plain English for developers and users.
@@ -226,16 +228,48 @@ func AllTaxGuides() []TaxGuideEntry {
 	return out
 }
 
+// taxGuideAliases maps separator-insensitive keys (names people actually type)
+// to guide codes.
+var taxGuideAliases = map[string]string{
+	"vat": "VAT", "valueaddedtax": "VAT", "valueadded": "VAT",
+	"wht": "WHT", "withholdingtax": "WHT", "withholding": "WHT", "incometaxwithholding": "WHT",
+	"whvat": "WHVAT", "withholdingvat": "WHVAT",
+	"tot": "TOT", "turnovertax": "TOT", "turnover": "TOT",
+	"paye": "PAYE", "payasyouearn": "PAYE", "payroll": "PAYE", "employmenttax": "PAYE",
+	"excise": "EXCISE", "exciseduty": "EXCISE",
+	"tourism": "TOURISM", "ctdl": "TOURISM", "tourismlevy": "TOURISM", "cateringlevy": "TOURISM",
+	"sept": "SEPT", "significanteconomicpresencetax": "SEPT", "dst": "SEPT", "digitalservicetax": "SEPT",
+	"mri": "MRI", "rentalincome": "MRI", "monthlyrentalincome": "MRI", "rentaltax": "MRI",
+	"import": "IMPORT", "imports": "IMPORT", "customs": "IMPORT", "importduty": "IMPORT", "customsduty": "IMPORT",
+	"citcgt": "CIT_CGT", "cit": "CIT_CGT", "cgt": "CIT_CGT", "corporatetax": "CIT_CGT",
+	"capitalgainstax": "CIT_CGT", "corporationtax": "CIT_CGT",
+}
+
 // GetTaxGuide returns the guide entry for a given tax head code (e.g. "VAT", "WHT", "PAYE", "TOT").
+// Names and misspellings are resolved too: "withholding tax", "payee" (for PAYE),
+// and "customs" all find their entry; unknown codes suggest the closest match.
 func GetTaxGuide(code string) (*TaxGuideEntry, error) {
-	c := strings.ToUpper(strings.TrimSpace(code))
+	key := fuzzy.Key(code)
+	target := strings.ToUpper(strings.TrimSpace(code))
+	if alias, ok := taxGuideAliases[key]; ok {
+		target = alias
+	}
 	for _, g := range taxGuides {
-		if g.Code == c {
+		if g.Code == target {
 			g.Examples = slices.Clone(g.Examples)
 			return &g, nil
 		}
 	}
-	return nil, fmt.Errorf("unknown Kenyan tax guide code %q", code)
+	if best, _, ok := fuzzy.Closest(code, []string{"VAT", "WHT", "WHVAT", "TOT", "PAYE", "EXCISE", "TOURISM", "SEPT", "MRI", "IMPORT", "CIT_CGT"}, 1); ok {
+		for _, g := range taxGuides {
+			if g.Code == best {
+				g.Examples = slices.Clone(g.Examples)
+				return &g, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("unknown Kenyan tax guide code %q (available: VAT, WHT, WHVAT, TOT, PAYE, EXCISE, TOURISM, SEPT, MRI, IMPORT, CIT_CGT)%s",
+		code, fuzzy.DidYouMean(code, []string{"VAT", "WHT", "WHVAT", "TOT", "PAYE", "EXCISE", "TOURISM", "SEPT", "MRI", "IMPORT", "CIT_CGT"}))
 }
 
 // SearchTaxGuide searches Kenyan tax guides by keyword.
@@ -256,7 +290,13 @@ func SearchTaxGuide(query string) []TaxGuideEntry {
 }
 
 // VATScheduleItems returns curated Kenyan supplies for a specific TaxType (or all if empty).
+// Aliases such as "standard" or "b" resolve like NormalizeTaxType.
 func VATScheduleItems(taxType TaxType) []ScheduleItem {
+	if taxType != "" {
+		if norm, err := NormalizeTaxType(string(taxType)); err == nil {
+			taxType = norm
+		}
+	}
 	var out []ScheduleItem
 	for _, item := range vatScheduleCatalog {
 		if taxType == "" || item.TaxType == taxType {
@@ -312,6 +352,11 @@ func SuggestTax(query string) []TaxSuggestion {
 				if kw == tok {
 					score += 4
 				} else if strings.Contains(kw, tok) {
+					score += 2
+				} else if len(tok) >= 4 && !strings.Contains(kw, " ") &&
+					fuzzy.Levenshtein(tok, kw) <= 1 {
+					// One-edit misspellings of keywords ("softwere",
+					// "restarant", "hotle") still classify.
 					score += 2
 				}
 			}

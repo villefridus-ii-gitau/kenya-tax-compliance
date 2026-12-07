@@ -21,6 +21,12 @@ func TestParseDecimalHalfUpEdgeCases(t *testing.T) {
 		{"0.0001", 2, 0},
 		{"-0.0001", 2, 0},
 		{"92233720368547758.07", 2, 9223372036854775807},
+		// Exponent notation from generic JSON encoders / spreadsheets.
+		{"1e3", 2, 100000},
+		{"5.22E2", 2, 52200},
+		{"1.5e1", 2, 1500},
+		{"15e-1", 2, 150},
+		{"-2.5e-2", 2, -3},
 	}
 	for _, tc := range cases {
 		got, err := ParseDecimal(tc.input, tc.places)
@@ -31,7 +37,7 @@ func TestParseDecimalHalfUpEdgeCases(t *testing.T) {
 }
 
 func TestParseDecimalRejectsMalformedAndOverflow(t *testing.T) {
-	for _, input := range []string{"", " ", "-", "+", "1.2.3", "1e3", "0x10", "--1", "1 000"} {
+	for _, input := range []string{"", " ", "-", "+", "1.2.3", "1e", "1e10000", "0x10", "--1", "1 000"} {
 		if _, err := ParseDecimal(input, 2); !errors.Is(err, ErrInvalidDecimal) {
 			t.Fatalf("input %q: expected ErrInvalidDecimal, got %v", input, err)
 		}

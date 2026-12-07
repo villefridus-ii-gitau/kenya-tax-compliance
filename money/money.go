@@ -24,6 +24,8 @@ var (
 	ErrInvalidDecimal = errors.New("invalid decimal number")
 	// ErrOverflow indicates that an exact rounded result exceeds the int64 range.
 	ErrOverflow = errors.New("integer monetary amount overflow")
+	// ErrInvalidCurrency indicates a currency code that is not a plausible alphabetic code.
+	ErrInvalidCurrency = errors.New("invalid currency code (expected a 3-letter code such as KES, or KSh)")
 )
 
 var (
@@ -68,7 +70,20 @@ type Qty int64
 func QtyFromInt(n int64) Qty { return Qty(MulDivHalfUp(n, 1000, 1)) }
 
 // QtyFromFloat converts a float quantity into Qty using ROUND_HALF_UP.
-func QtyFromFloat(f float64) Qty { return Qty(math.Round(f * 1000)) }
+// NaN becomes zero and out-of-range values saturate instead of converting
+// to an implementation-defined integer.
+func QtyFromFloat(f float64) Qty {
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f > float64(math.MaxInt64)/1000 {
+		return Qty(math.MaxInt64)
+	}
+	if f < float64(math.MinInt64)/1000 {
+		return Qty(math.MinInt64)
+	}
+	return Qty(math.Round(f * 1000))
+}
 
 // MarshalJSON formats Qty as a three-decimal JSON number (e.g. 1.000).
 func (q Qty) MarshalJSON() ([]byte, error) {
@@ -155,6 +170,12 @@ func ParseDecimal(text string, places int) (int64, error) {
 	if text == "" {
 		return 0, fmt.Errorf("%w: sign only", ErrInvalidDecimal)
 	}
+	// Accept exponent notation ("1e3", "5.22E2") emitted by generic JSON
+	// encoders and spreadsheets by expanding it to a plain decimal first.
+	text, err := expandExponent(text)
+	if err != nil {
+		return 0, err
+	}
 
 	var whole, fraction uint64
 	limit := uint64(math.MaxInt64)
@@ -224,8 +245,54 @@ func ParseDecimal(text string, places int) (int64, error) {
 	return int64(result), nil
 }
 
+// expandExponent rewrites a decimal mantissa with an optional e/E exponent
+// (unsigned; the caller has already removed any sign) as a plain decimal.
+// Malformed exponents are returned unchanged for the main parser to reject.
+func expandExponent(text string) (string, error) {
+	idx := strings.IndexAny(text, "eE")
+	if idx < 0 {
+		return text, nil
+	}
+	mantissa, expText := text[:idx], text[idx+1:]
+	exp, err := strconv.Atoi(expText)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid exponent in %q", ErrInvalidDecimal, text)
+	}
+	if exp > 999 || exp < -999 {
+		return "", fmt.Errorf("%w: %w", ErrInvalidDecimal, ErrOverflow)
+	}
+	digits := strings.ReplaceAll(mantissa, ".", "")
+	if digits == "" || strings.Count(mantissa, ".") > 1 {
+		return text, nil // main parser reports the malformed mantissa
+	}
+	point := len(digits)
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		point = dot
+	}
+	point += exp
+	switch {
+	case point <= 0:
+		return "0." + strings.Repeat("0", -point) + digits, nil
+	case point >= len(digits):
+		return digits + strings.Repeat("0", point-len(digits)), nil
+	default:
+		return digits[:point] + "." + digits[point:], nil
+	}
+}
+
 // FromMajor converts major currency units (e.g. 522.00) to integer cents (52200).
+// NaN becomes zero and out-of-range values saturate instead of converting
+// to an implementation-defined integer.
 func FromMajor(major float64) int64 {
+	if math.IsNaN(major) {
+		return 0
+	}
+	if major > float64(math.MaxInt64)/100 {
+		return math.MaxInt64
+	}
+	if major < float64(math.MinInt64)/100 {
+		return math.MinInt64
+	}
 	return int64(math.Round(major * 100))
 }
 
@@ -304,6 +371,28 @@ func ExtractInclusiveTaxHalfUp(grossCents, rateBps int64) (taxableCents, taxCent
 	return taxableCents, taxCents
 }
 
+// NormalizeCurrencyCode upper-cases and validates a currency code for display
+// and document headers. Empty means KES. Kenyan aliases "KSh", "shillings"
+// and "Kenyan shilling" map to KES. Codes must be 3-5 letters.
+func NormalizeCurrencyCode(raw string) (string, error) {
+	cur := strings.ToUpper(strings.TrimSpace(raw))
+	switch cur {
+	case "":
+		return "KES", nil
+	case "KSH", "SHILLING", "SHILLINGS", "KENYANSHILLING", "KENYANSHILLINGS":
+		return "KES", nil
+	}
+	if len(cur) < 3 || len(cur) > 5 {
+		return "", fmt.Errorf("%w: %q", ErrInvalidCurrency, raw)
+	}
+	for _, r := range cur {
+		if r < 'A' || r > 'Z' {
+			return "", fmt.Errorf("%w: %q", ErrInvalidCurrency, raw)
+		}
+	}
+	return cur, nil
+}
+
 // Format renders cents with currency code, e.g. "KES 522.00".
 func Format(cents int64, currency string) string {
 	cur := strings.ToUpper(strings.TrimSpace(currency))
@@ -360,8 +449,11 @@ func formatMagnitude(cents uint64) string {
 }
 
 // NormalizeKRAPIN trims, uppercases, and validates a Kenyan KRA PIN.
+// Common copy-paste separators (spaces, hyphens) inside the PIN are removed,
+// so "P052 296 195 S" and "p052-296-195-s" are accepted.
 func NormalizeKRAPIN(pin string) (string, error) {
 	cleaned := strings.ToUpper(strings.TrimSpace(pin))
+	cleaned = strings.NewReplacer(" ", "", "-", "", "\t", "").Replace(cleaned)
 	if !reKRAPIN.MatchString(cleaned) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidKRAPIN, pin)
 	}
@@ -389,8 +481,15 @@ func KRAPINType(pin string) string {
 // NormalizeKenyanPhone normalizes 07xx, 01xx, +254xx, or 254xx numbers to 254XXXXXXXXX.
 func NormalizeKenyanPhone(raw string) (string, error) {
 	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(cleaned)
+	cleaned = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "").Replace(cleaned)
 	cleaned = strings.TrimPrefix(cleaned, "+")
+	cleaned = strings.TrimPrefix(cleaned, "00254") // 00254 is the international dialling prefix
+	if len(cleaned) == 12 && strings.HasPrefix(cleaned, "254") {
+		// already in international form; leave for the regex below
+	} else if strings.HasPrefix(cleaned, "254") && len(cleaned) > 12 {
+		// e.g. a trunk zero after the country code: 2540712345678
+		cleaned = "254" + strings.TrimPrefix(cleaned[3:], "0")
+	}
 	if strings.HasPrefix(cleaned, "07") || strings.HasPrefix(cleaned, "01") {
 		cleaned = "254" + cleaned[1:]
 	} else if (strings.HasPrefix(cleaned, "7") || strings.HasPrefix(cleaned, "1")) && len(cleaned) == 9 {
