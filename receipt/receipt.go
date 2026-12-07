@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
 )
@@ -96,7 +97,21 @@ type ReceiptData struct {
 
 // NormalizeTruthfulness ensures an unaccepted or incomplete-evidence document
 // is never labelled as an official TAX INVOICE, and local fixtures are clearly marked.
+// Kind and evidence-source spellings are normalized first ("invoice",
+// "credit-note", "local", "simulator") so a lowercase fixture label cannot
+// quietly drop the LOCAL FIXTURE warning.
 func (d *ReceiptData) NormalizeTruthfulness() {
+	if norm, err := oscu.NormalizeEvidenceSource(string(d.EvidenceSource)); err == nil {
+		d.EvidenceSource = norm
+	}
+	switch fuzzy.Key(string(d.Kind)) {
+	case "taxinvoice", "invoice":
+		d.Kind = KindTaxInvoice
+	case "creditnote":
+		d.Kind = KindCreditNote
+	case "paymentreceipt", "receipt":
+		d.Kind = KindReceipt
+	}
 	if d.Metadata.Currency == "" {
 		d.Metadata.Currency = "KES"
 	}

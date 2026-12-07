@@ -14,13 +14,30 @@ var (
 	reKRAPIN  = regexp.MustCompile(`(?i)\bA\d{9}[A-Z]\b`)
 )
 
+// Keys are matched after lower-casing and stripping separators, so
+// "cmcKey", "cmc-key", and "CMC_KEY" all hit the same protection.
 var sensitiveKeys = map[string]bool{
-	"cmckey": true, "cmc_key": true, "userpswd": true, "user_pswd": true,
+	"cmckey": true, "userpswd": true, "usrpswd": true,
 	"pwd": true, "password": true, "secret": true, "token": true,
-	"auth_token": true, "api_key": true, "webhook_secret": true,
-	"passkey": true, "consumer_secret": true, "phone": true, "email": true,
-	"telno": true, "custmblno": true, "national_id": true,
+	"authtoken": true, "apikey": true, "xapikey": true, "webhooksecret": true,
+	"passkey": true, "consumersecret": true, "clientsecret": true,
+	"accesstoken": true, "refreshtoken": true, "sessiontoken": true,
+	"bearer": true, "bearertoken": true, "privatekey": true,
+	"phone": true, "phonenumber": true, "mobileno": true, "email": true, "emailaddress": true,
+	"telno": true, "custmblno": true, "nationalid": true, "idnumber": true,
 	"pin": true, "custtin": true, "supplrtin": true, "authorization": true,
+}
+
+func normalizeKey(k string) string {
+	k = strings.ToLower(strings.TrimSpace(k))
+	var b strings.Builder
+	for _, r := range k {
+		if r == '-' || r == '_' || r == ' ' || r == '.' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // RedactString masks emails, Kenyan phone numbers, and 8-digit IDs in arbitrary text.
@@ -63,8 +80,7 @@ func RedactMap(m map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		norm := strings.ToLower(strings.TrimSpace(k))
-		if sensitiveKeys[norm] {
+		if sensitiveKeys[normalizeKey(k)] {
 			out[k] = "[REDACTED]"
 			continue
 		}

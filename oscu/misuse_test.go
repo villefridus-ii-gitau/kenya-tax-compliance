@@ -1,6 +1,7 @@
 package oscu
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -88,5 +89,29 @@ func TestHTTPClientMisuse(t *testing.T) {
 	}
 	if url := BuildVerificationURL("banana", "P052296195S", "00", "ABC"); strings.Contains(url, "api.kra") || strings.Contains(url, "&mode=") {
 		t.Errorf("unknown env must use sandbox verifier: %s", url)
+	}
+}
+
+func TestSimulatorZeroValueAndNilReceiver(t *testing.T) {
+	ctx := context.Background()
+	var zero Simulator // &Simulator{} instead of NewSimulator()
+	resp, err := zero.SelectInitOsdcInfo(ctx, &InitOsdcRequest{TIN: "P052296195S", BranchID: "00"})
+	if err != nil || resp.Data.Info.SDCID == "" {
+		t.Fatalf("zero simulator init: %+v %v", resp, err)
+	}
+	if _, err := zero.SaveItem(ctx, &SaveItemRequest{ItemCode: "I1", ItemClassCode: "43231500"}); err != nil {
+		t.Fatalf("zero simulator SaveItem: %v", err)
+	}
+	if _, err := zero.SaveStockMaster(ctx, &SaveStockMasterRequest{ItemCode: "I1"}); err != nil {
+		t.Fatalf("zero simulator SaveStockMaster: %v", err)
+	}
+
+	var nilSim *Simulator
+	if _, err := nilSim.SelectCodeList(ctx, &LastReqRequest{}); err == nil {
+		t.Error("nil simulator should error, not panic")
+	}
+	nilSim.SetRequireCmcKey(true) // must not panic
+	if _, err := nilSim.SaveTrnsSalesOsdc(ctx, &SaveSaleRequest{}); err == nil {
+		t.Error("nil simulator sale should error")
 	}
 }

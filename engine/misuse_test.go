@@ -207,6 +207,30 @@ func TestEngineNewRejectsTypedNilStore(t *testing.T) {
 	}
 }
 
+func TestEngineMasterDataValidation(t *testing.T) {
+	eng, ctx := newMisuseEngine(t, Hooks{})
+	if _, err := eng.RegisterItem(ctx, "", oscu.SaveItemRequest{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("empty item codes: %v", err)
+	}
+	if _, err := eng.RegisterItem(ctx, "", oscu.SaveItemRequest{
+		ItemCode: "I1", ItemClassCode: "43231500", TaxType: "banana",
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("banana tax type on item: %v", err)
+	}
+	// Aliases normalize instead of reaching KRA verbatim.
+	if _, err := eng.RegisterItem(ctx, "", oscu.SaveItemRequest{
+		ItemCode: "I1", ItemClassCode: "43231500", TaxType: "standard",
+	}); err != nil {
+		t.Errorf("standard tax type on item: %v", err)
+	}
+	if _, err := eng.RecordPurchase(ctx, "", oscu.InsertPurchaseRequest{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("purchase without invoice_no: %v", err)
+	}
+	if _, err := eng.SyncStockMaster(ctx, "", oscu.SaveStockMasterRequest{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("stock master without item_code: %v", err)
+	}
+}
+
 func TestPanickingHookIsReportedNotFatal(t *testing.T) {
 	eng, ctx := newMisuseEngine(t, Hooks{
 		OnAccepted: func(context.Context, *store.FiscalDocument, *receipt.ReceiptData) {

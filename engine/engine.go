@@ -1280,6 +1280,23 @@ func (e *Engine) RegisterItem(ctx context.Context, tenantID string, req oscu.Sav
 	if req.RegrID == "" {
 		req.RegrID, req.RegrName, req.ModrID, req.ModrName = "system", "system", "system", "system"
 	}
+	if strings.TrimSpace(req.ItemCode) == "" || strings.TrimSpace(req.ItemClassCode) == "" {
+		return nil, invalidRequest(errors.New("item_code and item_class_code are required"))
+	}
+	if req.TaxType != "" {
+		norm, err := tax.NormalizeTaxType(req.TaxType)
+		if err != nil {
+			return nil, invalidRequest(err)
+		}
+		req.TaxType = string(norm)
+	}
+	if req.ItemTypeCode != "" {
+		norm, err := tax.NormalizeItemType(req.ItemTypeCode)
+		if err != nil {
+			return nil, invalidRequest(err)
+		}
+		req.ItemTypeCode = string(norm)
+	}
 	resp, err := e.oscu.SaveItem(ctx, &req)
 	if err != nil {
 		return nil, err
@@ -1309,6 +1326,9 @@ func (e *Engine) RecordPurchase(ctx context.Context, tenantID string, req oscu.I
 	req.BranchID = seller.BranchID
 	if req.RegrID == "" {
 		req.RegrID, req.RegrName, req.ModrID, req.ModrName = "system", "system", "system", "system"
+	}
+	if req.InvoiceNo <= 0 {
+		return nil, invalidRequest(errors.New("invoice_no must be positive"))
 	}
 	resp, err := e.oscu.InsertTrnsPurchase(ctx, &req)
 	if err != nil {
@@ -1347,6 +1367,9 @@ func (e *Engine) RecordStockIO(ctx context.Context, tenantID string, req oscu.In
 	req.BranchID = seller.BranchID
 	if req.RegrID == "" {
 		req.RegrID, req.RegrName, req.ModrID, req.ModrName = "system", "system", "system", "system"
+	}
+	if req.SARNo <= 0 {
+		return nil, invalidRequest(errors.New("sar_no must be positive"))
 	}
 	resp, err := e.oscu.InsertStockIO(ctx, &req)
 	if err != nil {
@@ -1448,6 +1471,9 @@ func (e *Engine) SaveBranchCustomer(ctx context.Context, tenantID string, req os
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.CustomerNo) == "" {
+		return nil, invalidRequest(errors.New("customer_no is required"))
+	}
 	return e.oscu.SaveBhfCustomer(ctx, &req)
 }
 
@@ -1462,6 +1488,9 @@ func (e *Engine) SaveBranchUser(ctx context.Context, tenantID string, req oscu.S
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.UserID) == "" {
+		return nil, invalidRequest(errors.New("user_id is required"))
+	}
 	return e.oscu.SaveBhfUser(ctx, &req)
 }
 
@@ -1476,6 +1505,9 @@ func (e *Engine) SaveBranchInsurance(ctx context.Context, tenantID string, req o
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.InsuranceCode) == "" {
+		return nil, invalidRequest(errors.New("insurance_code is required"))
+	}
 	return e.oscu.SaveBhfInsurance(ctx, &req)
 }
 
@@ -1498,6 +1530,9 @@ func (e *Engine) SaveItemComposition(ctx context.Context, tenantID string, req o
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.ItemCode) == "" || strings.TrimSpace(req.CompItemCode) == "" {
+		return nil, invalidRequest(errors.New("item_code and composition item_code are required"))
+	}
 	return e.oscu.SaveItemComposition(ctx, &req)
 }
 
@@ -1520,6 +1555,9 @@ func (e *Engine) UpdateImportItem(ctx context.Context, tenantID string, req oscu
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.TaskCode) == "" {
+		return nil, invalidRequest(errors.New("task_code is required"))
+	}
 	return e.oscu.UpdateImportItem(ctx, &req)
 }
 
@@ -1566,6 +1604,9 @@ func (e *Engine) SyncStockMaster(ctx context.Context, tenantID string, req oscu.
 		return nil, ErrSellerNotConfigured
 	}
 	req.TIN, req.BranchID = seller.TIN, seller.BranchID
+	if strings.TrimSpace(req.ItemCode) == "" {
+		return nil, invalidRequest(errors.New("item_code is required"))
+	}
 	return e.oscu.SaveStockMaster(ctx, &req)
 }
 

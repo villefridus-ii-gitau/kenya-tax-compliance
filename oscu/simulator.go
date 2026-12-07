@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -94,6 +95,66 @@ func NewSimulator() *Simulator {
 	return s
 }
 
+// clock returns the simulator time, defaulting for a zero-value Simulator.
+func (s *Simulator) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// initLocked lazily initializes maps/clock so a zero-value Simulator{}
+// (instead of NewSimulator()) works. Caller must hold s.mu (write lock).
+func (s *Simulator) initLocked() {
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.branches == nil {
+		s.branches = make(map[string]BranchRecord)
+	}
+	if s.customers == nil {
+		s.customers = make(map[string]SaveBranchCustomerRequest)
+	}
+	if s.users == nil {
+		s.users = make(map[string]SaveBranchUserRequest)
+	}
+	if s.insurances == nil {
+		s.insurances = make(map[string]SaveBranchInsuranceRequest)
+	}
+	if s.items == nil {
+		s.items = make(map[string]SaveItemRequest)
+	}
+	if s.importItems == nil {
+		s.importItems = make(map[string]ImportItemRecord)
+	}
+	if s.sales == nil {
+		s.sales = make(map[int64]SaveSaleRequest)
+	}
+	if s.saleResponses == nil {
+		s.saleResponses = make(map[int64]SaveSaleData)
+	}
+	if s.creditedByOrig == nil {
+		s.creditedByOrig = make(map[int64]int64)
+	}
+	if s.stockMaster == nil {
+		s.stockMaster = make(map[string]money.Qty)
+	}
+	if s.sdcID == "" {
+		s.sdcID = "KRACU0400000391"
+	}
+	if s.mrcNo == "" {
+		s.mrcNo = "KRA0010000391"
+	}
+	if s.dvcID == "" {
+		s.dvcID = "DVC-LOCAL-001"
+	}
+	if s.cmcKey == "" {
+		s.cmcKey = "LOCAL-SIM-CMC-KEY-0001"
+	}
+}
+
+var errNilSimulator = errors.New("OSCU simulator is not initialized")
+
 func (s *Simulator) Name() string                   { return "KRA_ETIMS_OSCU_LOCAL_SIMULATOR" }
 func (s *Simulator) Environment() Environment       { return EnvLocal }
 func (s *Simulator) EvidenceSource() EvidenceSource { return EvidenceLocalFixture }
@@ -101,6 +162,9 @@ func (s *Simulator) Available() bool                { return true }
 
 // SetRequireCmcKey enforces header/key validation when served over HTTP.
 func (s *Simulator) SetRequireCmcKey(v bool) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.requireCmcKey = v
@@ -108,6 +172,9 @@ func (s *Simulator) SetRequireCmcKey(v bool) {
 
 // SetRequireItemRegistration enforces KRA error 903 if an item was not saved via /saveItem.
 func (s *Simulator) SetRequireItemRegistration(v bool) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.requireItemReg = v
@@ -115,6 +182,9 @@ func (s *Simulator) SetRequireItemRegistration(v bool) {
 
 // SetNextError injects a transport-level error on the next request.
 func (s *Simulator) SetNextError(err error) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextError = err
@@ -122,6 +192,9 @@ func (s *Simulator) SetNextError(err error) {
 
 // SetNextRejection injects a KRA business rejection on the next request.
 func (s *Simulator) SetNextRejection(code, msg string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextRejection = &RejectionError{Endpoint: PathSaveTrnsSalesOsdc, Code: code, Message: msg, Info: tax.LookupResultCode(code)}
@@ -129,6 +202,9 @@ func (s *Simulator) SetNextRejection(code, msg string) {
 
 // SetIncompleteEvidence causes the next sale acceptance to omit rcptSign (tests reconciliation).
 func (s *Simulator) SetIncompleteEvidence(v bool) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextIncompleteEvidence = v
@@ -155,7 +231,7 @@ func (s *Simulator) okHeader() BaseResponse {
 	return BaseResponse{
 		ResultCode: ResultSuccess,
 		ResultMsg:  "It is succeeded (LOCAL_FIXTURE — not KRA conformance evidence)",
-		ResultDate: money.FormatKRADateTime(s.now()),
+		ResultDate: money.FormatKRADateTime(s.clock()),
 	}
 }
 
@@ -169,7 +245,11 @@ func reject(endpoint, code, msg string) error {
 }
 
 func (s *Simulator) SelectInitOsdcInfo(_ context.Context, req *InitOsdcRequest) (*InitOsdcResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if err := s.popFault(PathSelectInitOsdcInfo); err != nil {
 		return nil, err
@@ -218,6 +298,9 @@ func (s *Simulator) SelectInitOsdcInfo(_ context.Context, req *InitOsdcRequest) 
 }
 
 func (s *Simulator) SelectCodeList(_ context.Context, _ *LastReqRequest) (*CodeListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entries := tax.BuiltInCodeList()
@@ -240,6 +323,9 @@ func (s *Simulator) SelectCodeList(_ context.Context, _ *LastReqRequest) (*CodeL
 }
 
 func (s *Simulator) SelectItemClsList(_ context.Context, _ *LastReqRequest) (*ItemClassListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp ItemClassListResponse
@@ -255,6 +341,9 @@ func (s *Simulator) SelectItemClsList(_ context.Context, _ *LastReqRequest) (*It
 }
 
 func (s *Simulator) SelectBhfList(_ context.Context, req *LastReqRequest) (*BranchListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp BranchListResponse
@@ -271,17 +360,23 @@ func (s *Simulator) SelectBhfList(_ context.Context, req *LastReqRequest) (*Bran
 }
 
 func (s *Simulator) SelectNoticeList(_ context.Context, _ *LastReqRequest) (*NoticeListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp NoticeListResponse
 	resp.BaseResponse = s.okHeader()
 	resp.Data.NoticeList = []NoticeRecord{
-		{NoticeNo: 1, Title: "eTIMS OSCU v2.0 Local Simulator Active", Contents: "Local fixture mode is active. No data is transmitted to KRA.", RegName: "SYSTEM", RegDate: money.FormatKRADateTime(s.now())},
+		{NoticeNo: 1, Title: "eTIMS OSCU v2.0 Local Simulator Active", Contents: "Local fixture mode is active. No data is transmitted to KRA.", RegName: "SYSTEM", RegDate: money.FormatKRADateTime(s.clock())},
 	}
 	return &resp, nil
 }
 
 func (s *Simulator) SelectCustomer(_ context.Context, req *CustomerLookupRequest) (*CustomerLookupResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if req == nil {
@@ -300,7 +395,11 @@ func (s *Simulator) SelectCustomer(_ context.Context, req *CustomerLookupRequest
 }
 
 func (s *Simulator) SaveBhfCustomer(_ context.Context, req *SaveBranchCustomerRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.CustomerNo) == "" {
 		return nil, reject(PathSaveBhfCustomer, "900", "custNo is required")
@@ -311,7 +410,11 @@ func (s *Simulator) SaveBhfCustomer(_ context.Context, req *SaveBranchCustomerRe
 }
 
 func (s *Simulator) SaveBhfUser(_ context.Context, req *SaveBranchUserRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.UserID) == "" {
 		return nil, reject(PathSaveBhfUser, "900", "userId is required")
@@ -322,7 +425,11 @@ func (s *Simulator) SaveBhfUser(_ context.Context, req *SaveBranchUserRequest) (
 }
 
 func (s *Simulator) SaveBhfInsurance(_ context.Context, req *SaveBranchInsuranceRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.InsuranceCode) == "" {
 		return nil, reject(PathSaveBhfInsurance, "900", "isrccCd is required")
@@ -333,7 +440,11 @@ func (s *Simulator) SaveBhfInsurance(_ context.Context, req *SaveBranchInsurance
 }
 
 func (s *Simulator) SaveItem(_ context.Context, req *SaveItemRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.ItemCode) == "" || strings.TrimSpace(req.ItemClassCode) == "" {
 		return nil, reject(PathSaveItem, "900", "itemCd and itemClsCd are required")
@@ -344,6 +455,9 @@ func (s *Simulator) SaveItem(_ context.Context, req *SaveItemRequest) (*BaseResp
 }
 
 func (s *Simulator) SelectItemList(_ context.Context, _ *LastReqRequest) (*ItemListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp ItemListResponse
@@ -355,7 +469,11 @@ func (s *Simulator) SelectItemList(_ context.Context, _ *LastReqRequest) (*ItemL
 }
 
 func (s *Simulator) SaveItemComposition(_ context.Context, req *SaveItemCompositionRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.ItemCode) == "" || strings.TrimSpace(req.CompItemCode) == "" {
 		return nil, reject(PathSaveItemComposition, "900", "itemCd and cpstItemCd are required")
@@ -366,6 +484,9 @@ func (s *Simulator) SaveItemComposition(_ context.Context, req *SaveItemComposit
 }
 
 func (s *Simulator) SelectImportItemList(_ context.Context, _ *LastReqRequest) (*ImportItemListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp ImportItemListResponse
@@ -377,6 +498,9 @@ func (s *Simulator) SelectImportItemList(_ context.Context, _ *LastReqRequest) (
 }
 
 func (s *Simulator) UpdateImportItem(_ context.Context, req *UpdateImportItemRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.TaskCode) == "" {
@@ -392,7 +516,11 @@ func (s *Simulator) UpdateImportItem(_ context.Context, req *UpdateImportItemReq
 }
 
 func (s *Simulator) SaveTrnsSalesOsdc(_ context.Context, req *SaveSaleRequest) (*SaveSaleResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if err := s.popFault(PathSaveTrnsSalesOsdc); err != nil {
 		return nil, err
@@ -447,7 +575,7 @@ func (s *Simulator) SaveTrnsSalesOsdc(_ context.Context, req *SaveSaleRequest) (
 	s.lastSaleRcptNo++
 	s.totRcptNo++
 
-	now := s.now()
+	now := s.clock()
 	stamp := money.FormatKRADateTime(now)
 	raw, _ := json.Marshal(req)
 	sum := sha256.Sum256(raw)
@@ -484,6 +612,9 @@ func (s *Simulator) SaveTrnsSalesOsdc(_ context.Context, req *SaveSaleRequest) (
 }
 
 func (s *Simulator) SelectTrnsSalesList(_ context.Context, _ *LastReqRequest) (*SalesListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp SalesListResponse
@@ -495,6 +626,9 @@ func (s *Simulator) SelectTrnsSalesList(_ context.Context, _ *LastReqRequest) (*
 }
 
 func (s *Simulator) QuerySaleRecovery(_ context.Context, invoiceNumber int64) (*QuerySaleResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	data, ok := s.saleResponses[invoiceNumber]
@@ -509,6 +643,9 @@ func (s *Simulator) QuerySaleRecovery(_ context.Context, invoiceNumber int64) (*
 }
 
 func (s *Simulator) SelectTrnsPurchaseSalesList(_ context.Context, _ *LastReqRequest) (*PurchaseSalesListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp PurchaseSalesListResponse
@@ -518,6 +655,9 @@ func (s *Simulator) SelectTrnsPurchaseSalesList(_ context.Context, _ *LastReqReq
 }
 
 func (s *Simulator) InsertTrnsPurchase(_ context.Context, req *InsertPurchaseRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if req == nil || req.InvoiceNo <= 0 {
@@ -530,6 +670,9 @@ func (s *Simulator) InsertTrnsPurchase(_ context.Context, req *InsertPurchaseReq
 }
 
 func (s *Simulator) SelectStockMoveList(_ context.Context, _ *LastReqRequest) (*StockMoveListResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var resp StockMoveListResponse
@@ -539,7 +682,11 @@ func (s *Simulator) SelectStockMoveList(_ context.Context, _ *LastReqRequest) (*
 }
 
 func (s *Simulator) InsertStockIO(_ context.Context, req *InsertStockIORequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || req.SARNo <= 0 {
 		return nil, reject(PathInsertStockIO, "900", "positive sarNo is required")
@@ -557,7 +704,11 @@ func (s *Simulator) InsertStockIO(_ context.Context, req *InsertStockIORequest) 
 }
 
 func (s *Simulator) SaveStockMaster(_ context.Context, req *SaveStockMasterRequest) (*BaseResponse, error) {
+	if s == nil {
+		return nil, errNilSimulator
+	}
 	s.mu.Lock()
+	s.initLocked()
 	defer s.mu.Unlock()
 	if req == nil || strings.TrimSpace(req.ItemCode) == "" {
 		return nil, reject(PathSaveStockMaster, "900", "itemCd is required")
@@ -570,6 +721,11 @@ func (s *Simulator) SaveStockMaster(_ context.Context, req *SaveStockMasterReque
 // ServeHTTP exposes all 21 KRA OSCU v2.0 endpoints over HTTP for realistic integration testing.
 func (s *Simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"resultCd":"999","resultMsg":"simulator is not initialized"}`))
+		return
+	}
 	path := r.URL.Path
 	if idx := strings.LastIndex(path, "/"); idx >= 0 {
 		path = path[idx:]

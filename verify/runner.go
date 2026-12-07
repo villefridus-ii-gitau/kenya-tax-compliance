@@ -43,6 +43,9 @@ type VerificationReport struct {
 
 // FormatText renders a human-readable verification report.
 func (r *VerificationReport) FormatText() string {
+	if r == nil {
+		return "(nil verification report)\n"
+	}
 	var sb strings.Builder
 	status := "PASS"
 	if !r.Passed {
@@ -91,7 +94,15 @@ func NewRunner(opts Options) *Runner {
 }
 
 // Run executes all 9 verification checks and returns the report.
+// A nil Runner, nil context, or a half-wired hub (e.g. &taxhub.TaxHub{})
+// yields a failed report instead of a panic.
 func (r *Runner) Run(ctx context.Context) *VerificationReport {
+	if r == nil {
+		r = NewRunner(Options{})
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hub := r.opts.Hub
 	var err error
 	if hub == nil {
@@ -100,6 +111,11 @@ func (r *Runner) Run(ctx context.Context) *VerificationReport {
 			return &VerificationReport{TenantID: r.opts.TenantID, Passed: false, Checks: []CheckResult{{Name: "init_hub", Passed: false, Error: err.Error()}}}
 		}
 		defer hub.Close()
+	}
+	if hub.Store == nil || hub.OSCU == nil || hub.Engine == nil || hub.Audit == nil {
+		return &VerificationReport{TenantID: r.opts.TenantID, Passed: false, FailedCnt: 1, Checks: []CheckResult{
+			{Name: "init_hub", Error: "verification hub is not fully wired (store, OSCU transport, engine, and audit logger are required)"},
+		}}
 	}
 	if hub.OSCU.Environment() != oscu.EnvLocal || hub.OSCU.EvidenceSource() != oscu.EvidenceLocalFixture {
 		return &VerificationReport{TenantID: r.opts.TenantID, Passed: false, FailedCnt: 1, Checks: []CheckResult{
