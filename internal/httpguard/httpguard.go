@@ -39,7 +39,14 @@ func Endpoint(raw string, permitLoopback bool) (*url.URL, error) {
 	if permitLoopback && u.Scheme == "http" && (ip.IsLoopback() || strings.EqualFold(u.Hostname(), "localhost")) {
 		return u, nil
 	}
-	return nil, errors.New("endpoint requires HTTPS")
+	switch u.Scheme {
+	case "http":
+		return nil, errors.New("endpoint requires HTTPS (plain HTTP is only allowed for loopback development servers)")
+	case "htps", "httpss", "hhtps":
+		return nil, fmt.Errorf("endpoint scheme %q looks like a typo for \"https\"", u.Scheme)
+	default:
+		return nil, fmt.Errorf("endpoint requires HTTPS, got scheme %q", u.Scheme)
+	}
 }
 
 var transport = &http.Transport{

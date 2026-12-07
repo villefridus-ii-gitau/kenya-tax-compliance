@@ -41,6 +41,17 @@ func main() {
 }
 ```
 
+## Forgiving by design — and strict where it matters
+
+This library is built for everyone who plugs it in, including people having a bad day. Where a mistake is unambiguous, it is forgiven; where guessing could charge the wrong tax, it fails with a message that names the value and the fix:
+
+- **Stringly-typed values** arriving from JSON, forms, environment variables, or `fmt.Sprint` resolve case- and separator-insensitively: tax types (`standard`, `16%`, `b`), price modes (`VAT inclusive`, `excl`), payment methods (`M-Pesa`, `mobile money`, `cheque`), WHT categories (`Consultancy Agency`), receipt formats (`Thermal-58`, `80mm`), reconciliation decisions (`not submitted`), statutory kinds (`withholding_tax`), and free-text classification (`softwere`, `restarant`) all work. One-edit misspellings of unambiguous words are accepted; anything else errors with a “did you mean …?” suggestion.
+- **Provider spellings** are normalized at startup: environments (`prod`, `production`, `Sandbox`, `simulator`) and SQL dialects (`PostgreSQL`, `pg`, `sqlite3`, `mariadb`, even `postgre`/`sqllite`). Unknown providers fail immediately, naming the value — they never silently fall back to a disabled transport or an in-memory store. `sqlserver`/`oracle` are reported as unsupported, not as typos.
+- **Contradictory inputs error** instead of silently picking one: `unit_price_cents` vs `major_price`, `quantity` vs `quantity_milli`, `tax_type` vs `tax_category`, a discount given as both cents and rate, or excise as both rate and specific duty. Negative amounts, discount rates over 100%, and invalid KRA PINs/phones/currencies are rejected with the field named.
+- **HTTP JSON** rejects unknown fields, so a typo'd `unit_price_cent` fails with the field name instead of pricing a line at zero; type mismatches name the field too. Query parameters accept their common aliases (`?query=`, `?customer_pin=`, `?since=`).
+- **Nil and zero misuse** returns errors instead of panics: nil contexts, a nil or zero `Engine`, zero-value `Policy`/`MemoryStore`/`Simulator`, typed-nil stores, and double `Close()` calls are all handled. Host hooks that panic are reported as errors on the (already persisted) result.
+- **Intentional defaults** (documented, unchanged): empty tax type means standard B, empty price mode means exclusive, quantity 0 means 1, empty payment method means cash, and an empty environment in the OSCU HTTP client means disabled — while a hub with an explicitly empty environment uses the local simulator.
+
 ## Core Capabilities
 
 - VAT and invoice calculations use integer cents and round half up. The tax guide describes the bundled statutory presets and their applicable periods. [Tax guide](docs/kenya-tax-guide.md)
