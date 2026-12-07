@@ -60,7 +60,7 @@ func orBackground(ctx context.Context) context.Context {
 
 // Record redacts sensitive fields, links PrevHash -> EntryHash, and persists the entry atomically.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
-	if l == nil || l.store == nil {
+	if l == nil || store.IsNil(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	ctx = orBackground(ctx)
@@ -77,7 +77,7 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 // RecordWebhook persists and deduplicates a verified callback and its audit entry.
 // A split store records both in the audit backend so they can commit together.
 func (l *Logger) RecordWebhook(ctx context.Context, record *store.WebhookRecord, ev Event) error {
-	if l == nil || l.store == nil {
+	if l == nil || store.IsNil(l.store) {
 		return errors.New("audit logger is not configured")
 	}
 	ctx = orBackground(ctx)
@@ -188,7 +188,7 @@ func (l *Logger) append(ctx context.Context, entry *store.AuditEntry) error {
 
 // List returns audit entries matching f.
 func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
-	if l == nil || l.store == nil {
+	if l == nil || store.IsNil(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	return l.store.ListAudit(orBackground(ctx), f)
@@ -196,7 +196,7 @@ func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry,
 
 // VerifyChain validates the SHA-256 hash chain for tenantID (or all tenants if empty).
 func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
-	if l == nil || l.store == nil {
+	if l == nil || store.IsNil(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	ctx = orBackground(ctx)

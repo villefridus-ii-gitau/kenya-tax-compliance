@@ -192,6 +192,21 @@ func TestWebhookSignatureEncodings(t *testing.T) {
 	}
 }
 
+func TestEngineNewRejectsTypedNilStore(t *testing.T) {
+	var typedNil *store.MemoryStore
+	if _, err := New(Config{Store: typedNil}); err == nil {
+		t.Error("typed-nil store must be rejected at construction, not panic later")
+	}
+	var nilSim *oscu.Simulator
+	eng, err := New(Config{Store: store.NewMemoryStore(), OSCU: nilSim})
+	if err != nil {
+		t.Fatalf("typed-nil transport forgiven to simulator default: %v", err)
+	}
+	if eng.OSCU() == nil || eng.OSCU().Environment() != oscu.EnvLocal {
+		t.Errorf("transport = %v", eng.OSCU())
+	}
+}
+
 func TestPanickingHookIsReportedNotFatal(t *testing.T) {
 	eng, ctx := newMisuseEngine(t, Hooks{
 		OnAccepted: func(context.Context, *store.FiscalDocument, *receipt.ReceiptData) {

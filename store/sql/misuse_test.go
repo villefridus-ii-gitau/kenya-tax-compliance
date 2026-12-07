@@ -54,3 +54,44 @@ func TestSQLStoreSchemaAndDoubleCloseForgiveness(t *testing.T) {
 		t.Fatalf("second close (defer+explicit pattern) must be forgiven: %v", err)
 	}
 }
+
+func TestSQLStoreNilReceiverAndArgs(t *testing.T) {
+	ctx := context.Background()
+	var nilStore *sqlstore.Store
+	if err := nilStore.Migrate(ctx); err == nil {
+		t.Error("nil store Migrate should error")
+	}
+	if _, err := nilStore.GetSeller(ctx, "t1"); err == nil {
+		t.Error("nil store GetSeller should error")
+	}
+	if err := nilStore.SaveSeller(ctx, nil); err == nil {
+		t.Error("nil store SaveSeller should error")
+	}
+	if nilStore.DriverInfo() != "sql:uninitialized" {
+		t.Errorf("nil DriverInfo = %q", nilStore.DriverInfo())
+	}
+	if err := nilStore.Close(); err != nil {
+		t.Errorf("nil store Close should be a forgiving no-op: %v", err)
+	}
+
+	open, err := sqlstore.Open(filepath.Join(t.TempDir(), "nilargs.db"), sqlstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	if err := open.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := open.SaveSeller(ctx, nil); err == nil {
+		t.Error("SaveSeller(nil) accepted")
+	}
+	if err := open.SaveDocument(nil, nil); err == nil {
+		t.Error("SaveDocument(nil ctx, nil doc) accepted")
+	}
+	if err := open.AppendAuditAtomic(ctx, nil, nil); err == nil {
+		t.Error("AppendAuditAtomic(nil, nil) accepted")
+	}
+	if _, err := open.GetSeller(nil, "missing"); err == nil {
+		t.Error("GetSeller with nil context should not panic (error expected here is ErrNotFound value check below)")
+	}
+}

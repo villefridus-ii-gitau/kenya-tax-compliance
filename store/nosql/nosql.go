@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
@@ -29,22 +30,57 @@ type Store struct {
 }
 
 // NewStore wraps a CollectionStore.
+// NewStore wraps a CollectionStore. A nil collection is reported by every
+// operation (see ready) rather than panicking the first time it is used.
 func NewStore(driver string, col CollectionStore) *Store {
+	driver = strings.TrimSpace(driver)
 	if driver == "" {
 		driver = "nosql"
 	}
 	return &Store{driver: driver, col: col}
 }
 
-func (s *Store) Migrate(context.Context) error { return nil }
-func (s *Store) Close() error                  { return nil }
-func (s *Store) DriverInfo() string            { return "nosql:" + s.driver }
+var errNilCollection = errors.New("nosql store requires a CollectionStore")
+
+// ready reports a nil receiver or a missing backend collection instead of
+// panicking on a nil interface call deep inside an operation.
+func (s *Store) ready() error {
+	if s == nil || s.col == nil {
+		return errNilCollection
+	}
+	return nil
+}
+
+func orBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	if s == nil {
+		return errNilCollection
+	}
+	return nil
+}
+func (s *Store) Close() error { return nil }
+func (s *Store) DriverInfo() string {
+	if s == nil {
+		return "nosql:uninitialized"
+	}
+	return "nosql:" + s.driver
+}
 
 func (s *Store) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
 	return s.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, 0)
 }
 
 func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	ctx = orBackground(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := tenantID + "|" + tin + "|" + branchID + "|" + deviceSerial
@@ -69,6 +105,13 @@ func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branc
 }
 
 func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if sc == nil {
+		return errors.New("seller config is required")
+	}
 	raw, err := json.Marshal(sc)
 	if err != nil {
 		return err
@@ -77,6 +120,10 @@ func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
 }
 
 func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerConfig, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	raw, err := s.col.Get(ctx, "sellers", tenantID)
 	if err != nil {
 		return nil, err
@@ -89,6 +136,13 @@ func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerCo
 }
 
 func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if d == nil {
+		return errors.New("fiscal document is required")
+	}
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -97,6 +151,10 @@ func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error
 }
 
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	raw, err := s.col.Get(ctx, "documents", tenantID+"|"+id)
 	if err != nil {
 		return nil, err
@@ -112,6 +170,10 @@ func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Fi
 }
 
 func (s *Store) GetDocumentByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	docs, err := s.ListDocuments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
@@ -125,6 +187,10 @@ func (s *Store) GetDocumentByIdempotencyKey(ctx context.Context, tenantID, key s
 }
 
 func (s *Store) GetDocumentByTraderInvoiceNo(ctx context.Context, tenantID, trd string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	docs, err := s.ListDocuments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
@@ -138,6 +204,10 @@ func (s *Store) GetDocumentByTraderInvoiceNo(ctx context.Context, tenantID, trd 
 }
 
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "documents")
 	if err != nil {
 		return nil, err
@@ -176,6 +246,13 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Fis
 }
 
 func (s *Store) SaveAttempt(ctx context.Context, a *store.FiscalAttempt) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if a == nil {
+		return errors.New("fiscal attempt is required")
+	}
 	raw, err := json.Marshal(a)
 	if err != nil {
 		return err
@@ -184,6 +261,10 @@ func (s *Store) SaveAttempt(ctx context.Context, a *store.FiscalAttempt) error {
 }
 
 func (s *Store) ListAttempts(ctx context.Context, tenantID, documentID string) ([]*store.FiscalAttempt, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "attempts")
 	if err != nil {
 		return nil, err
@@ -199,6 +280,13 @@ func (s *Store) ListAttempts(ctx context.Context, tenantID, documentID string) (
 }
 
 func (s *Store) SaveItem(ctx context.Context, item *store.CatalogItem) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if item == nil {
+		return errors.New("catalog item is required")
+	}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		return err
@@ -207,9 +295,16 @@ func (s *Store) SaveItem(ctx context.Context, item *store.CatalogItem) error {
 }
 
 func (s *Store) GetItem(ctx context.Context, tenantID, itemCode string) (*store.CatalogItem, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	raw, err := s.col.Get(ctx, "items", tenantID+"|"+itemCode)
 	if err != nil {
-		return nil, store.ErrNotFound
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err // a backend outage is not "not found"
 	}
 	var it store.CatalogItem
 	if err := json.Unmarshal(raw, &it); err != nil {
@@ -219,6 +314,10 @@ func (s *Store) GetItem(ctx context.Context, tenantID, itemCode string) (*store.
 }
 
 func (s *Store) ListItems(ctx context.Context, tenantID string) ([]*store.CatalogItem, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "items")
 	if err != nil {
 		return nil, err
@@ -234,6 +333,13 @@ func (s *Store) ListItems(ctx context.Context, tenantID string) ([]*store.Catalo
 }
 
 func (s *Store) SavePurchase(ctx context.Context, p *store.PurchaseRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if p == nil {
+		return errors.New("purchase record is required")
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -242,6 +348,10 @@ func (s *Store) SavePurchase(ctx context.Context, p *store.PurchaseRecord) error
 }
 
 func (s *Store) ListPurchases(ctx context.Context, f store.Filter) ([]*store.PurchaseRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "purchases")
 	if err != nil {
 		return nil, err
@@ -257,6 +367,13 @@ func (s *Store) ListPurchases(ctx context.Context, f store.Filter) ([]*store.Pur
 }
 
 func (s *Store) SaveStockMovement(ctx context.Context, m *store.StockMovement) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if m == nil {
+		return errors.New("stock movement is required")
+	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -265,6 +382,10 @@ func (s *Store) SaveStockMovement(ctx context.Context, m *store.StockMovement) e
 }
 
 func (s *Store) ListStockMovements(ctx context.Context, f store.Filter) ([]*store.StockMovement, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "stock_movements")
 	if err != nil {
 		return nil, err
@@ -280,12 +401,33 @@ func (s *Store) ListStockMovements(ctx context.Context, f store.Filter) ([]*stor
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	ctx = orBackground(ctx)
 	_, err := s.col.Get(ctx, "webhooks", provider+"|"+eventKey)
-	return err == nil, nil
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	// Previously every backend error was reported as "not seen", letting
+	// replayed webhooks through whenever the collection store hiccuped.
+	return false, err
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) error {
-	if ok, _ := s.HasWebhookEvent(ctx, w.Provider, w.EventKey); ok {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if w == nil {
+		return errors.New("webhook record is required")
+	}
+	if ok, err := s.HasWebhookEvent(ctx, w.Provider, w.EventKey); err != nil {
+		return err
+	} else if ok {
 		return store.ErrAlreadyExists
 	}
 	raw, err := json.Marshal(w)
@@ -296,6 +438,13 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) er
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if entry == nil {
+		return errors.New("audit entry is required")
+	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -304,6 +453,10 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	rows, err := s.col.List(ctx, "audit")
 	if err != nil {
 		return nil, err
@@ -319,6 +472,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID})
 	if err != nil || len(list) == 0 {
 		return nil, err

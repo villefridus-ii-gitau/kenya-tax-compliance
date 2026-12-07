@@ -90,13 +90,13 @@ type Engine struct {
 
 // New creates an Engine.
 func New(cfg Config) (*Engine, error) {
-	if cfg.Store == nil {
+	if store.IsNil(cfg.Store) {
 		return nil, errors.New("store is required")
 	}
 	if cfg.Audit == nil {
 		cfg.Audit = audit.NewLogger(cfg.Store)
 	}
-	if cfg.OSCU == nil {
+	if store.IsNil(cfg.OSCU) {
 		cfg.OSCU = oscu.NewSimulator()
 	}
 	if cfg.Policy == nil {
@@ -160,7 +160,7 @@ func (e *Engine) OSCU() oscu.Transport {
 // nil context, both common host-application mistakes that would otherwise
 // panic deep inside a store or transport call.
 func (e *Engine) ready(ctx context.Context) (context.Context, error) {
-	if e == nil || e.store == nil || e.oscu == nil {
+	if e == nil || store.IsNil(e.store) || store.IsNil(e.oscu) {
 		return ctx, ErrNilEngine
 	}
 	if ctx == nil {

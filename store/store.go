@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -17,6 +18,20 @@ var (
 	ErrAlreadyExists    = errors.New("record already exists")
 	ErrCounterExhausted = errors.New("invoice counter exhausted")
 )
+
+// IsNil reports whether v is nil, including a typed nil (e.g. a nil
+// *MemoryStore stored in a Store interface, which == nil checks miss).
+func IsNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // ValidateTenantID validates the identifier shared by the HTTP, fiscal, and storage APIs.
 func ValidateTenantID(tenant string) error {

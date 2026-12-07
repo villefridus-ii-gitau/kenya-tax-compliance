@@ -54,6 +54,22 @@ type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *stdsql.Row
 }
 
+var errNilStore = errors.New("SQL store is not initialized")
+
+func (s *Store) ready() error {
+	if s == nil || s.db == nil {
+		return errNilStore
+	}
+	return nil
+}
+
+func orBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func (s *Store) queries() queryer {
 	if s.tx != nil {
 		return s.tx
@@ -238,11 +254,17 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) DriverInfo() string {
+	if s == nil || s.db == nil {
+		return "sql:uninitialized"
+	}
 	return fmt.Sprintf("sql:%s(prefix=%s)", s.opts.Dialect, s.opts.TablePrefix)
 }
 
 // TableNames returns the 9 managed SQL table names.
 func (s *Store) TableNames() []string {
+	if s == nil {
+		return nil
+	}
 	bases := []string{
 		"sellers", "invoice_counters", "documents", "attempts",
 		"items", "purchases", "stock_movements", "webhooks", "audit_log",
@@ -255,6 +277,10 @@ func (s *Store) TableNames() []string {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
 	if s.opts.SchemaName != "" && s.opts.Dialect == DialectPostgres {
 		if _, err := s.db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+s.opts.SchemaName); err != nil {
 			return err
@@ -415,6 +441,10 @@ func (s *Store) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, 
 }
 
 func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	ctx = orBackground(ctx)
 	key := tenantID + "|" + tin + "|" + branchID + "|" + deviceSerial
 	var current int64
 	err := s.withLock(ctx, key, func(tx *stdsql.Tx) error {
@@ -439,6 +469,13 @@ func (s *Store) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branc
 }
 
 func (s *Store) WithFiscalDocuments(ctx context.Context, tenantID string, fn func(store.FiscalDocuments) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if fn == nil {
+		return errors.New("fiscal transaction function is required")
+	}
 	key := fmt.Sprintf("fiscal:%x", sha256.Sum256([]byte(tenantID)))
 	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
 		scoped := *s
@@ -512,6 +549,13 @@ func (s *Store) upsert(ctx context.Context, table string, keys, columns []string
 }
 
 func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if sc == nil {
+		return errors.New("seller config is required")
+	}
 	raw, err := json.Marshal(sc)
 	if err != nil {
 		return err
@@ -522,6 +566,10 @@ func (s *Store) SaveSeller(ctx context.Context, sc *store.SellerConfig) error {
 }
 
 func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerConfig, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	var raw string
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ?`, s.tbl("sellers"))
 	err := s.db.QueryRowContext(ctx, s.rebind(q), tenantID).Scan(&raw)
@@ -539,6 +587,13 @@ func (s *Store) GetSeller(ctx context.Context, tenantID string) (*store.SellerCo
 }
 
 func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if d == nil {
+		return errors.New("fiscal document is required")
+	}
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -552,14 +607,26 @@ func (s *Store) SaveDocument(ctx context.Context, d *store.FiscalDocument) error
 }
 
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	return s.scanDocRowCtx(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? AND id = ?`, s.tbl("documents")), tenantID, id)
 }
 
 func (s *Store) GetDocumentByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	return s.scanDocRowCtx(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? AND idempotency_key = ?`, s.tbl("documents")), tenantID, key)
 }
 
 func (s *Store) GetDocumentByTraderInvoiceNo(ctx context.Context, tenantID, trdInvcNo string) (*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	return s.scanDocRowCtx(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? AND trader_invoice_no = ?`, s.tbl("documents")), tenantID, trdInvcNo)
 }
 
@@ -580,6 +647,10 @@ func (s *Store) scanDocRowCtx(ctx context.Context, q string, args ...any) (*stor
 }
 
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.FiscalDocument, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	var conds []string
 	var args []any
 	if f.TenantID != "" {
@@ -643,6 +714,13 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Fis
 }
 
 func (s *Store) SaveAttempt(ctx context.Context, a *store.FiscalAttempt) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if a == nil {
+		return errors.New("fiscal attempt is required")
+	}
 	raw, err := json.Marshal(a)
 	if err != nil {
 		return err
@@ -653,6 +731,10 @@ func (s *Store) SaveAttempt(ctx context.Context, a *store.FiscalAttempt) error {
 }
 
 func (s *Store) ListAttempts(ctx context.Context, tenantID, documentID string) ([]*store.FiscalAttempt, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? AND document_id = ? ORDER BY attempt_number ASC`, s.tbl("attempts"))
 	rows, err := s.db.QueryContext(ctx, s.rebind(q), tenantID, documentID)
 	if err != nil {
@@ -675,6 +757,13 @@ func (s *Store) ListAttempts(ctx context.Context, tenantID, documentID string) (
 }
 
 func (s *Store) SaveItem(ctx context.Context, item *store.CatalogItem) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if item == nil {
+		return errors.New("catalog item is required")
+	}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		return err
@@ -684,6 +773,10 @@ func (s *Store) SaveItem(ctx context.Context, item *store.CatalogItem) error {
 }
 
 func (s *Store) GetItem(ctx context.Context, tenantID, itemCode string) (*store.CatalogItem, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	var raw string
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? AND item_code = ?`, s.tbl("items"))
 	err := s.db.QueryRowContext(ctx, s.rebind(q), tenantID, itemCode).Scan(&raw)
@@ -701,6 +794,10 @@ func (s *Store) GetItem(ctx context.Context, tenantID, itemCode string) (*store.
 }
 
 func (s *Store) ListItems(ctx context.Context, tenantID string) ([]*store.CatalogItem, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	q := fmt.Sprintf(`SELECT payload FROM %s`, s.tbl("items"))
 	var args []any
 	if tenantID != "" {
@@ -729,6 +826,13 @@ func (s *Store) ListItems(ctx context.Context, tenantID string) ([]*store.Catalo
 }
 
 func (s *Store) SavePurchase(ctx context.Context, p *store.PurchaseRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if p == nil {
+		return errors.New("purchase record is required")
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -739,6 +843,10 @@ func (s *Store) SavePurchase(ctx context.Context, p *store.PurchaseRecord) error
 }
 
 func (s *Store) ListPurchases(ctx context.Context, f store.Filter) ([]*store.PurchaseRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	q := fmt.Sprintf(`SELECT payload FROM %s`, s.tbl("purchases"))
 	var args []any
 	if f.TenantID != "" {
@@ -773,6 +881,13 @@ func (s *Store) ListPurchases(ctx context.Context, f store.Filter) ([]*store.Pur
 }
 
 func (s *Store) SaveStockMovement(ctx context.Context, m *store.StockMovement) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if m == nil {
+		return errors.New("stock movement is required")
+	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -783,6 +898,10 @@ func (s *Store) SaveStockMovement(ctx context.Context, m *store.StockMovement) e
 }
 
 func (s *Store) ListStockMovements(ctx context.Context, f store.Filter) ([]*store.StockMovement, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	q := fmt.Sprintf(`SELECT payload FROM %s`, s.tbl("stock_movements"))
 	var args []any
 	if f.TenantID != "" {
@@ -811,6 +930,10 @@ func (s *Store) ListStockMovements(ctx context.Context, f store.Filter) ([]*stor
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	ctx = orBackground(ctx)
 	var x int
 	q := fmt.Sprintf(`SELECT 1 FROM %s WHERE provider = ? AND event_key = ?`, s.tbl("webhooks"))
 	err := s.db.QueryRowContext(ctx, s.rebind(q), provider, eventKey).Scan(&x)
@@ -824,6 +947,13 @@ func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) 
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if w == nil {
+		return errors.New("webhook record is required")
+	}
 	ins := fmt.Sprintf(`INSERT INTO %s (provider, event_key, tenant_id, received_at) VALUES (?, ?, ?, ?)`, s.tbl("webhooks"))
 	_, err := s.db.ExecContext(ctx, s.rebind(ins), w.Provider, w.EventKey, w.TenantID, w.ReceivedAt.UTC().Format(time.RFC3339Nano))
 	if err != nil {
@@ -835,6 +965,13 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) er
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if entry == nil {
+		return errors.New("audit entry is required")
+	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -845,6 +982,13 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if entry == nil || assign == nil {
+		return errors.New("audit entry and hash assignment are required")
+	}
 	key := fmt.Sprintf("audit:%x", sha256.Sum256([]byte(entry.TenantID)))
 	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
 		return s.appendAudit(ctx, tx, entry, assign)
@@ -852,6 +996,13 @@ func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, 
 }
 
 func (s *Store) AppendWebhookAtomic(ctx context.Context, w *store.WebhookRecord, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if w == nil || entry == nil || assign == nil {
+		return errors.New("webhook record, audit entry, and hash assignment are required")
+	}
 	key := fmt.Sprintf("audit:%x", sha256.Sum256([]byte(entry.TenantID)))
 	return s.withLock(ctx, key, func(tx *stdsql.Tx) error {
 		var existing int
@@ -899,6 +1050,10 @@ func (s *Store) appendAudit(ctx context.Context, tx *stdsql.Tx, entry *store.Aud
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	q := fmt.Sprintf(`SELECT payload FROM %s`, s.tbl("audit_log"))
 	var args []any
 	if f.TenantID != "" {
@@ -930,6 +1085,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = orBackground(ctx)
 	var raw string
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1`, s.tbl("audit_log"))
 	err := s.db.QueryRowContext(ctx, s.rebind(q), tenantID).Scan(&raw)

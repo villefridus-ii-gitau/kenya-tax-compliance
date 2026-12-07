@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"sort"
 	"sync"
@@ -40,16 +41,75 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (m *MemoryStore) Migrate(context.Context) error { return nil }
+var errNilMemoryStore = errors.New("memory store is not initialized")
+
+func (m *MemoryStore) ready() error {
+	if m == nil {
+		return errNilMemoryStore
+	}
+	return nil
+}
+
+func orBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// initLocked lazily initializes maps so a zero MemoryStore{} (instead of
+// NewMemoryStore()) works instead of panicking on nil-map assignment.
+// Callers must hold m.mu (write lock).
+func (m *MemoryStore) initLocked() {
+	if m.counters == nil {
+		m.counters = make(map[string]int64)
+	}
+	if m.sellers == nil {
+		m.sellers = make(map[string]*SellerConfig)
+	}
+	if m.docs == nil {
+		m.docs = make(map[string]*FiscalDocument)
+	}
+	if m.docByIdem == nil {
+		m.docByIdem = make(map[string]string)
+	}
+	if m.docByTrd == nil {
+		m.docByTrd = make(map[string]string)
+	}
+	if m.attempts == nil {
+		m.attempts = make(map[string][]*FiscalAttempt)
+	}
+	if m.items == nil {
+		m.items = make(map[string]*CatalogItem)
+	}
+	if m.webhooks == nil {
+		m.webhooks = make(map[string]*WebhookRecord)
+	}
+	if m.audits == nil {
+		m.audits = make(map[string][]*AuditEntry)
+	}
+}
+
+func (m *MemoryStore) Migrate(context.Context) error { return m.ready() }
 func (m *MemoryStore) Close() error                  { return nil }
-func (m *MemoryStore) DriverInfo() string            { return "memory" }
+func (m *MemoryStore) DriverInfo() string {
+	if m == nil {
+		return "memory:uninitialized"
+	}
+	return "memory"
+}
 
 func (m *MemoryStore) NextInvoiceNumber(ctx context.Context, tenantID, tin, branchID, deviceSerial string) (int64, error) {
 	return m.NextInvoiceNumberAfter(ctx, tenantID, tin, branchID, deviceSerial, 0)
 }
 
 func (m *MemoryStore) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin, branchID, deviceSerial string, last int64) (int64, error) {
+	if err := m.ready(); err != nil {
+		return 0, err
+	}
+	ctx = orBackground(ctx)
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -64,6 +124,13 @@ func (m *MemoryStore) NextInvoiceNumberAfter(ctx context.Context, tenantID, tin,
 }
 
 func (m *MemoryStore) WithFiscalDocuments(ctx context.Context, _ string, fn func(FiscalDocuments) error) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if fn == nil {
+		return errors.New("fiscal transaction function is required")
+	}
 	m.fiscalMu.Lock()
 	defer m.fiscalMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -73,7 +140,14 @@ func (m *MemoryStore) WithFiscalDocuments(ctx context.Context, _ string, fn func
 }
 
 func (m *MemoryStore) SaveSeller(_ context.Context, s *SellerConfig) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if s == nil {
+		return errors.New("seller config is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	cp := *s
 	m.sellers[s.TenantID] = &cp
@@ -81,6 +155,9 @@ func (m *MemoryStore) SaveSeller(_ context.Context, s *SellerConfig) error {
 }
 
 func (m *MemoryStore) GetSeller(_ context.Context, tenantID string) (*SellerConfig, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	s, ok := m.sellers[tenantID]
@@ -92,7 +169,14 @@ func (m *MemoryStore) GetSeller(_ context.Context, tenantID string) (*SellerConf
 }
 
 func (m *MemoryStore) SaveDocument(_ context.Context, d *FiscalDocument) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if d == nil {
+		return errors.New("fiscal document is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	cp := cloneDoc(d)
 	k := d.TenantID + "\x00" + d.ID
@@ -107,6 +191,9 @@ func (m *MemoryStore) SaveDocument(_ context.Context, d *FiscalDocument) error {
 }
 
 func (m *MemoryStore) GetDocument(_ context.Context, tenantID, id string) (*FiscalDocument, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	d, ok := m.docs[tenantID+"\x00"+id]
@@ -117,6 +204,9 @@ func (m *MemoryStore) GetDocument(_ context.Context, tenantID, id string) (*Fisc
 }
 
 func (m *MemoryStore) GetDocumentByIdempotencyKey(_ context.Context, tenantID, key string) (*FiscalDocument, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	k, ok := m.docByIdem[tenantID+"\x00"+key]
@@ -131,6 +221,9 @@ func (m *MemoryStore) GetDocumentByIdempotencyKey(_ context.Context, tenantID, k
 }
 
 func (m *MemoryStore) GetDocumentByTraderInvoiceNo(_ context.Context, tenantID, trdInvcNo string) (*FiscalDocument, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	k, ok := m.docByTrd[tenantID+"\x00"+trdInvcNo]
@@ -145,6 +238,9 @@ func (m *MemoryStore) GetDocumentByTraderInvoiceNo(_ context.Context, tenantID, 
 }
 
 func (m *MemoryStore) ListDocuments(_ context.Context, f Filter) ([]*FiscalDocument, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []*FiscalDocument
@@ -186,7 +282,14 @@ func (m *MemoryStore) ListDocuments(_ context.Context, f Filter) ([]*FiscalDocum
 }
 
 func (m *MemoryStore) SaveAttempt(_ context.Context, a *FiscalAttempt) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if a == nil {
+		return errors.New("fiscal attempt is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	cp := *a
 	k := a.TenantID + "\x00" + a.DocumentID
@@ -195,6 +298,9 @@ func (m *MemoryStore) SaveAttempt(_ context.Context, a *FiscalAttempt) error {
 }
 
 func (m *MemoryStore) ListAttempts(_ context.Context, tenantID, documentID string) ([]*FiscalAttempt, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	list := m.attempts[tenantID+"\x00"+documentID]
@@ -207,7 +313,14 @@ func (m *MemoryStore) ListAttempts(_ context.Context, tenantID, documentID strin
 }
 
 func (m *MemoryStore) SaveItem(_ context.Context, item *CatalogItem) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if item == nil {
+		return errors.New("catalog item is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	cp := *item
 	m.items[item.TenantID+"\x00"+item.ItemCode] = &cp
@@ -215,6 +328,9 @@ func (m *MemoryStore) SaveItem(_ context.Context, item *CatalogItem) error {
 }
 
 func (m *MemoryStore) GetItem(_ context.Context, tenantID, itemCode string) (*CatalogItem, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	it, ok := m.items[tenantID+"\x00"+itemCode]
@@ -226,6 +342,9 @@ func (m *MemoryStore) GetItem(_ context.Context, tenantID, itemCode string) (*Ca
 }
 
 func (m *MemoryStore) ListItems(_ context.Context, tenantID string) ([]*CatalogItem, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []*CatalogItem
@@ -240,6 +359,12 @@ func (m *MemoryStore) ListItems(_ context.Context, tenantID string) ([]*CatalogI
 }
 
 func (m *MemoryStore) SavePurchase(_ context.Context, p *PurchaseRecord) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if p == nil {
+		return errors.New("purchase record is required")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := *p
@@ -249,6 +374,9 @@ func (m *MemoryStore) SavePurchase(_ context.Context, p *PurchaseRecord) error {
 }
 
 func (m *MemoryStore) ListPurchases(_ context.Context, f Filter) ([]*PurchaseRecord, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []*PurchaseRecord
@@ -269,6 +397,12 @@ func (m *MemoryStore) ListPurchases(_ context.Context, f Filter) ([]*PurchaseRec
 }
 
 func (m *MemoryStore) SaveStockMovement(_ context.Context, mv *StockMovement) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if mv == nil {
+		return errors.New("stock movement is required")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := *mv
@@ -278,6 +412,9 @@ func (m *MemoryStore) SaveStockMovement(_ context.Context, mv *StockMovement) er
 }
 
 func (m *MemoryStore) ListStockMovements(_ context.Context, f Filter) ([]*StockMovement, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []*StockMovement
@@ -292,6 +429,9 @@ func (m *MemoryStore) ListStockMovements(_ context.Context, f Filter) ([]*StockM
 }
 
 func (m *MemoryStore) HasWebhookEvent(_ context.Context, provider, eventKey string) (bool, error) {
+	if err := m.ready(); err != nil {
+		return false, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	_, ok := m.webhooks[provider+"\x00"+eventKey]
@@ -299,7 +439,14 @@ func (m *MemoryStore) HasWebhookEvent(_ context.Context, provider, eventKey stri
 }
 
 func (m *MemoryStore) SaveWebhookEvent(_ context.Context, w *WebhookRecord) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if w == nil {
+		return errors.New("webhook record is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	k := w.Provider + "\x00" + w.EventKey
 	if _, exists := m.webhooks[k]; exists {
@@ -311,7 +458,14 @@ func (m *MemoryStore) SaveWebhookEvent(_ context.Context, w *WebhookRecord) erro
 }
 
 func (m *MemoryStore) AppendAudit(_ context.Context, entry *AuditEntry) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	if entry == nil {
+		return errors.New("audit entry is required")
+	}
 	m.mu.Lock()
+	m.initLocked()
 	defer m.mu.Unlock()
 	cp := cloneAudit(entry)
 	m.audits[entry.TenantID] = append(m.audits[entry.TenantID], cp)
@@ -319,6 +473,13 @@ func (m *MemoryStore) AppendAudit(_ context.Context, entry *AuditEntry) error {
 }
 
 func (m *MemoryStore) AppendAuditAtomic(ctx context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if entry == nil || assign == nil {
+		return errors.New("audit entry and hash assignment are required")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -328,6 +489,13 @@ func (m *MemoryStore) AppendAuditAtomic(ctx context.Context, entry *AuditEntry, 
 }
 
 func (m *MemoryStore) AppendWebhookAtomic(ctx context.Context, w *WebhookRecord, entry *AuditEntry, assign func(*AuditEntry) error) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	ctx = orBackground(ctx)
+	if w == nil || entry == nil || assign == nil {
+		return errors.New("webhook record, audit entry, and hash assignment are required")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -346,6 +514,7 @@ func (m *MemoryStore) AppendWebhookAtomic(ctx context.Context, w *WebhookRecord,
 }
 
 func (m *MemoryStore) appendAudit(entry *AuditEntry, assign func(*AuditEntry) error) error {
+	m.initLocked()
 	list := m.audits[entry.TenantID]
 	entry.Sequence, entry.PrevHash = 1, "GENESIS"
 	if len(list) > 0 {
@@ -360,6 +529,9 @@ func (m *MemoryStore) appendAudit(entry *AuditEntry, assign func(*AuditEntry) er
 }
 
 func (m *MemoryStore) ListAudit(_ context.Context, f Filter) ([]*AuditEntry, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []*AuditEntry
@@ -381,6 +553,9 @@ func (m *MemoryStore) ListAudit(_ context.Context, f Filter) ([]*AuditEntry, err
 }
 
 func (m *MemoryStore) LastAudit(_ context.Context, tenantID string) (*AuditEntry, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	list := m.audits[tenantID]
@@ -391,6 +566,9 @@ func (m *MemoryStore) LastAudit(_ context.Context, tenantID string) (*AuditEntry
 }
 
 func cloneDoc(d *FiscalDocument) *FiscalDocument {
+	if d == nil {
+		return nil
+	}
 	cp := *d
 	cp.CanonicalSnapshot = append(json.RawMessage(nil), d.CanonicalSnapshot...)
 	cp.RequestSnapshot = append(json.RawMessage(nil), d.RequestSnapshot...)
@@ -404,6 +582,9 @@ func cloneDoc(d *FiscalDocument) *FiscalDocument {
 }
 
 func cloneAudit(e *AuditEntry) *AuditEntry {
+	if e == nil {
+		return nil
+	}
 	cp := *e
 	if e.RedactedDetails != nil {
 		cp.RedactedDetails = make(map[string]any, len(e.RedactedDetails))
