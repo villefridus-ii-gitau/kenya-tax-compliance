@@ -211,7 +211,11 @@ func NormalizeWHTCategory(raw string) (WHTCategory, error) {
 	return tax.NormalizeWHTCategory(raw)
 }
 func NormalizeCurrencyCode(raw string) (string, error) { return money.NormalizeCurrencyCode(raw) }
-func DefaultPolicy() *Policy                           { return tax.DefaultPolicy() }
+func NormalizeEnvironment(raw string) (Environment, error) {
+	return oscu.NormalizeEnvironment(raw)
+}
+func NormalizeDialect(raw string) (Dialect, error) { return sqlstore.NormalizeDialect(raw) }
+func DefaultPolicy() *Policy                       { return tax.DefaultPolicy() }
 func CalculatePrice(in PriceInput) (*LineCalculation, error) {
 	return tax.CalculatePrice(in)
 }

@@ -93,9 +93,22 @@ type HTTPClient struct {
 }
 
 // NewHTTPClient creates a hardened HTTPClient for Sandbox, Production, or Disabled mode.
+// Environment spellings are normalized ("production", "prod", "Sandbox");
+// an unrecognized value is reported by ConfigError instead of silently
+// disabling the transport. Identity fields are trimmed of copy-paste
+// whitespace so headers cannot carry stray spaces.
 func NewHTTPClient(cfg ClientConfig) *HTTPClient {
+	cfg.TIN = strings.TrimSpace(cfg.TIN)
+	cfg.BranchID = strings.TrimSpace(cfg.BranchID)
+	cfg.DeviceSerial = strings.TrimSpace(cfg.DeviceSerial)
+	cfg.CmcKey = strings.TrimSpace(cfg.CmcKey)
+	envErr := error(nil)
 	if cfg.Environment == "" {
 		cfg.Environment = EnvDisabled
+	} else if norm, err := NormalizeEnvironment(string(cfg.Environment)); err != nil {
+		envErr = err
+	} else {
+		cfg.Environment = norm
 	}
 	if cfg.HTTPTimeout <= 0 || cfg.HTTPTimeout > maxHTTPTimeout {
 		cfg.HTTPTimeout = defaultHTTPTimeout
@@ -116,33 +129,53 @@ func NewHTTPClient(cfg ClientConfig) *HTTPClient {
 		}
 	}
 
-	client := &HTTPClient{cfg: cfg, httpClient: httpguard.Client(cfg.HTTPTimeout, cfg.HTTPTransport)}
-	switch cfg.Environment {
-	case EnvDisabled:
-	case EnvSandbox, EnvProduction:
-		u, err := httpguard.Endpoint(baseURL, cfg.Environment == EnvSandbox)
-		if err != nil {
-			client.configErr = fmt.Errorf("invalid OSCU base URL: %w", err)
-		} else if u.ForceQuery || u.RawQuery != "" {
-			client.configErr = errors.New("OSCU base URL cannot contain a query")
-		} else {
-			client.baseURL = strings.TrimRight(u.String(), "/")
+	client := &HTTPClient{cfg: cfg, httpClient: httpguard.Client(cfg.HTTPTimeout, cfg.HTTPTransport), configErr: envErr}
+	if envErr == nil {
+		switch cfg.Environment {
+		case EnvDisabled:
+		case EnvSandbox, EnvProduction:
+			u, err := httpguard.Endpoint(baseURL, cfg.Environment == EnvSandbox)
+			if err != nil {
+				client.configErr = fmt.Errorf("invalid OSCU base URL: %w", err)
+			} else if u.ForceQuery || u.RawQuery != "" {
+				client.configErr = errors.New("OSCU base URL cannot contain a query")
+			} else {
+				client.baseURL = strings.TrimRight(u.String(), "/")
+			}
+		case EnvLocal:
+			client.configErr = errors.New("OSCU HTTP transport does not run in LOCAL mode; use the simulator transport for local fixtures (see oscu.NewSimulator)")
 		}
-	default:
-		client.configErr = errors.New("OSCU HTTP environment must be SANDBOX, PRODUCTION, or DISABLED")
 	}
 	return client
 }
 
 // ConfigError reports invalid transport configuration before the first request.
-func (c *HTTPClient) ConfigError() error { return c.configErr }
+func (c *HTTPClient) ConfigError() error {
+	if c == nil {
+		return errors.New("OSCU HTTP client is not initialized")
+	}
+	return c.configErr
+}
 
 // SubmissionReady checks local configuration without making a network request.
-func (c *HTTPClient) SubmissionReady() error { return c.checkReady(true) }
+func (c *HTTPClient) SubmissionReady() error {
+	if c == nil {
+		return errors.New("OSCU HTTP client is not initialized")
+	}
+	return c.checkReady(true)
+}
 
-func (c *HTTPClient) Name() string             { return "KRA_ETIMS_OSCU_HTTP" }
-func (c *HTTPClient) Environment() Environment { return c.cfg.Environment }
+func (c *HTTPClient) Name() string { return "KRA_ETIMS_OSCU_HTTP" }
+func (c *HTTPClient) Environment() Environment {
+	if c == nil {
+		return EnvDisabled
+	}
+	return c.cfg.Environment
+}
 func (c *HTTPClient) EvidenceSource() EvidenceSource {
+	if c == nil {
+		return EvidenceNone
+	}
 	switch c.cfg.Environment {
 	case EnvSandbox:
 		return EvidenceSandbox
@@ -153,6 +186,9 @@ func (c *HTTPClient) EvidenceSource() EvidenceSource {
 	}
 }
 func (c *HTTPClient) Available() bool {
+	if c == nil {
+		return false
+	}
 	return (c.cfg.Environment == EnvSandbox || c.cfg.Environment == EnvProduction) && c.baseURL != ""
 }
 
@@ -293,6 +329,12 @@ func (c *HTTPClient) SelectTrnsSalesList(ctx context.Context, req *LastReqReques
 }
 
 func (c *HTTPClient) QuerySaleRecovery(ctx context.Context, invoiceNumber int64) (*QuerySaleResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c == nil {
+		return nil, errors.New("OSCU HTTP client is not initialized")
+	}
 	if !c.cfg.RecoveryQueryEnabled {
 		return nil, errors.New("OSCU recovery query interface is disabled for this deployment")
 	}
@@ -379,6 +421,9 @@ type resultHeader interface {
 func (b *BaseResponse) header() *BaseResponse { return b }
 
 func (c *HTTPClient) checkReady(needCmcKey bool) error {
+	if c == nil {
+		return errors.New("OSCU HTTP client is not initialized")
+	}
 	if c.configErr != nil {
 		return c.configErr
 	}
@@ -392,6 +437,9 @@ func (c *HTTPClient) checkReady(needCmcKey bool) error {
 }
 
 func (c *HTTPClient) post(ctx context.Context, path string, needCmcKey bool, payload any, out resultHeader, allowNoData bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := c.checkReady(needCmcKey); err != nil {
 		return err
 	}

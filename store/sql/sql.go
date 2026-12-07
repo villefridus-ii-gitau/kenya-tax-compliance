@@ -13,8 +13,10 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
 )
 
@@ -38,10 +40,12 @@ type Options struct {
 
 // Store implements store.Store and store.AtomicAuditAppender over *sql.DB.
 type Store struct {
-	db     *stdsql.DB
-	opts   Options
-	ownsDB bool
-	tx     *stdsql.Tx
+	db        *stdsql.DB
+	opts      Options
+	ownsDB    bool
+	tx        *stdsql.Tx
+	closeOnce *sync.Once
+	closeErr  error
 }
 
 type queryer interface {
@@ -59,20 +63,53 @@ func (s *Store) queries() queryer {
 
 var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+var dialectAliases = map[string]Dialect{
+	"": DialectSQLite, "sqlite": DialectSQLite, "sqlite3": DialectSQLite,
+	"postgres": DialectPostgres, "postgresql": DialectPostgres, "pg": DialectPostgres, "psql": DialectPostgres,
+	"mysql": DialectMySQL, "mariadb": DialectMySQL,
+}
+
+// NormalizeDialect resolves SQL dialect names case- and separator-insensitively
+// ("PostgreSQL", "sqlite3", "pg", "mariadb") plus unambiguous misspellings
+// ("postgre", "sqllite", "mysq"). Empty means SQLite, matching Options'
+// default. Dialects this build cannot drive (sqlserver, oracle) are named
+// as unsupported instead of being confused with a typo.
+func NormalizeDialect(raw string) (Dialect, error) {
+	key := fuzzy.Key(raw)
+	if d, ok := dialectAliases[key]; ok {
+		return d, nil
+	}
+	switch key {
+	case "sqlserver", "sqlserver2012", "mssql", "oracle", "oracledb":
+		return "", fmt.Errorf("SQL dialect %q is not supported by this build (supported: sqlite, postgres, mysql)", raw)
+	}
+	bestDist := 2
+	var winners map[Dialect]bool
+	for k, d := range dialectAliases {
+		if k == "" || len([]rune(k)) < 4 {
+			continue
+		}
+		if dist := fuzzy.Levenshtein(key, k); dist < bestDist {
+			bestDist, winners = dist, map[Dialect]bool{d: true}
+		} else if dist == bestDist && winners != nil {
+			winners[d] = true
+		}
+	}
+	if len(winners) == 1 {
+		for d := range winners {
+			return d, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported SQL dialect %q (supported: sqlite, postgres, mysql)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"sqlite", "postgres", "mysql", "postgresql", "sqlite3"}))
+}
+
 func normalizeOptions(opts Options) (Options, error) {
-	if opts.Dialect == "" {
-		opts.Dialect = DialectSQLite
+	dialect, err := NormalizeDialect(string(opts.Dialect))
+	if err != nil {
+		return opts, err
 	}
-	switch strings.ToLower(strings.TrimSpace(string(opts.Dialect))) {
-	case "postgres", "postgresql":
-		opts.Dialect = DialectPostgres
-	case "mysql":
-		opts.Dialect = DialectMySQL
-	case "sqlite", "sqlite3":
-		opts.Dialect = DialectSQLite
-	default:
-		return opts, fmt.Errorf("unsupported SQL dialect %q", opts.Dialect)
-	}
+	opts.Dialect = dialect
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "ktc_"
 	}
@@ -86,6 +123,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.SchemaName != "" && (!safeIdent.MatchString(opts.SchemaName) || len(opts.SchemaName) > 63) {
 		return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
 	}
+	if opts.SchemaName != "" && opts.Dialect != DialectPostgres {
+		return opts, fmt.Errorf("schema name %q is only supported with the postgres dialect (got %s); remove SchemaName or use PostgreSQL", opts.SchemaName, opts.Dialect)
+	}
 	return opts, nil
 }
 
@@ -98,6 +138,9 @@ func Open(dsn string, opts Options) (*Store, error) {
 
 // OpenContext opens and pings a dedicated database using ctx.
 func OpenContext(ctx context.Context, dsn string, opts Options) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	norm, err := normalizeOptions(opts)
 	if err != nil {
 		return nil, err
@@ -121,7 +164,7 @@ func OpenContext(ctx context.Context, dsn string, opts Options) (*Store, error) 
 		_ = db.Close()
 		return nil, fmt.Errorf("ping %s: %w", norm.Dialect, err)
 	}
-	return &Store{db: db, opts: norm, ownsDB: true}, nil
+	return &Store{db: db, opts: norm, ownsDB: true, closeOnce: &sync.Once{}}, nil
 }
 
 // NewFromStdDB wraps a host application's existing *sql.DB (shared DB mode).
@@ -133,7 +176,7 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, opts: norm, ownsDB: false}, nil
+	return &Store{db: db, opts: norm, ownsDB: false, closeOnce: &sync.Once{}}, nil
 }
 
 func hasDriver(name string) bool {
@@ -179,11 +222,19 @@ func (s *Store) rebind(query string) string {
 	return b.String()
 }
 
+// Close releases a store-owned connection pool. It is idempotent: a second
+// (or later) Close is a no-op returning the first Close's result, so the
+// common "defer Close plus an explicit Close" pattern cannot error.
+// A shared (NewFromStdDB) pool is never closed here.
 func (s *Store) Close() error {
-	if s.ownsDB && s.db != nil {
+	if s == nil || !s.ownsDB || s.db == nil {
+		return nil
+	}
+	if s.closeOnce == nil {
 		return s.db.Close()
 	}
-	return nil
+	s.closeOnce.Do(func() { s.closeErr = s.db.Close() })
+	return s.closeErr
 }
 
 func (s *Store) DriverInfo() string {

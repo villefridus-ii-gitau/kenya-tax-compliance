@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/tax"
 )
@@ -22,6 +23,88 @@ const (
 	EnvSandbox    Environment = "SANDBOX"
 	EnvProduction Environment = "PRODUCTION"
 )
+
+var environmentAliases = map[string]Environment{
+	"": EnvDisabled, "disabled": EnvDisabled, "disable": EnvDisabled, "off": EnvDisabled, "none": EnvDisabled,
+	"local": EnvLocal, "localhost": EnvLocal, "simulator": EnvLocal, "sim": EnvLocal,
+	"dev": EnvLocal, "development": EnvLocal, "fixture": EnvLocal, "localfixture": EnvLocal,
+	"sandbox": EnvSandbox, "sbx": EnvSandbox, "staging": EnvSandbox, "stage": EnvSandbox, "uat": EnvSandbox,
+	"production": EnvProduction, "prod": EnvProduction, "live": EnvProduction,
+}
+
+// NormalizeEnvironment resolves environment names case- and
+// separator-insensitively ("production", "Sandbox", "prod", "LOCAL") plus
+// unambiguous misspellings ("sanddbox"). Empty means DISABLED, matching
+// NewHTTPClient's default. Unknown values error with a suggestion instead
+// of silently selecting an environment the caller did not ask for.
+func NormalizeEnvironment(raw string) (Environment, error) {
+	key := fuzzy.Key(raw)
+	if env, ok := environmentAliases[key]; ok {
+		return env, nil
+	}
+	if len([]rune(key)) >= 4 {
+		bestDist := 3
+		var winners map[Environment]bool
+		for k, env := range environmentAliases {
+			if k == "" || len([]rune(k)) < 4 {
+				continue
+			}
+			if d := fuzzy.Levenshtein(key, k); d < bestDist {
+				bestDist, winners = d, map[Environment]bool{env: true}
+			} else if d == bestDist && winners != nil {
+				winners[env] = true
+			}
+		}
+		if len(winners) == 1 {
+			for env := range winners {
+				return env, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown OSCU environment %q (expected DISABLED, LOCAL, SANDBOX, or PRODUCTION)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"DISABLED", "LOCAL", "SANDBOX", "PRODUCTION"}))
+}
+
+var evidenceSourceAliases = map[string]EvidenceSource{
+	"": EvidenceNone, "none": EvidenceNone, "off": EvidenceNone, "disabled": EvidenceNone,
+	"provider": EvidenceProvider, "production": EvidenceProvider, "live": EvidenceProvider, "kra": EvidenceProvider,
+	"localfixture": EvidenceLocalFixture, "local": EvidenceLocalFixture, "simulator": EvidenceLocalFixture,
+	"fixture": EvidenceLocalFixture,
+	"sandbox": EvidenceSandbox, "sbx": EvidenceSandbox, "staging": EvidenceSandbox,
+	"operator": EvidenceOperator, "manual": EvidenceOperator, "operatoraccepted": EvidenceOperator,
+}
+
+// NormalizeEvidenceSource resolves evidence provenance labels
+// case-insensitively ("local", "simulator", "production"), plus
+// unambiguous misspellings. Unknown values error; callers must not guess
+// a provenance stronger than the one supplied.
+func NormalizeEvidenceSource(raw string) (EvidenceSource, error) {
+	key := fuzzy.Key(raw)
+	if src, ok := evidenceSourceAliases[key]; ok {
+		return src, nil
+	}
+	if len([]rune(key)) >= 5 {
+		bestDist := 2
+		var winners map[EvidenceSource]bool
+		for k, src := range evidenceSourceAliases {
+			if len([]rune(k)) < 5 {
+				continue
+			}
+			if d := fuzzy.Levenshtein(key, k); d < bestDist {
+				bestDist, winners = d, map[EvidenceSource]bool{src: true}
+			} else if d == bestDist && winners != nil {
+				winners[src] = true
+			}
+		}
+		if len(winners) == 1 {
+			for src := range winners {
+				return src, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown evidence source %q (expected NONE, PROVIDER, LOCAL_FIXTURE, SANDBOX, or OPERATOR)%s",
+		raw, fuzzy.DidYouMean(raw, []string{"NONE", "PROVIDER", "LOCAL_FIXTURE", "SANDBOX", "OPERATOR"}))
+}
 
 const (
 	SandboxBaseURL      = "https://etims-api-sbx.kra.go.ke/etims-api"
@@ -97,10 +180,18 @@ func (e *UncertainSaleError) Error() string {
 func (e *UncertainSaleError) Unwrap() error { return ErrProvider }
 
 // BuildVerificationURL builds the official KRA eTIMS QR verification URL.
+// The environment is normalized first (so "production" works); anything that
+// does not resolve to PRODUCTION uses the sandbox verifier, which can never
+// overstate a fixture receipt as a live KRA receipt.
 func BuildVerificationURL(env Environment, tin, bhfID, rcptSign string) string {
-	base := ProductionVerifyURL
-	if env == EnvSandbox || env == EnvLocal || env == EnvDisabled {
-		base = SandboxVerifyURL
+	if norm, err := NormalizeEnvironment(string(env)); err == nil {
+		env = norm
+	} else {
+		env = EnvSandbox
+	}
+	base := SandboxVerifyURL
+	if env == EnvProduction {
+		base = ProductionVerifyURL
 	}
 	data := strings.ToUpper(strings.TrimSpace(tin)) +
 		strings.TrimSpace(bhfID) +

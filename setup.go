@@ -9,6 +9,7 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-tax-compliance/store/sql"
 )
 
 // ConfigError aggregates all configuration issues in plain English so developers
@@ -44,17 +45,34 @@ type QuickConfig struct {
 
 // QuickStart validates QuickConfig, opens the store, configures the seller,
 // and returns a ready-to-use Client.
+//
+// Environment and Dialect provider spellings are forgiven ("prod",
+// "production", "PostgreSQL", "pg", "sqlite3", plus unambiguous
+// misspellings); every remaining problem is reported together in one
+// ConfigError so the caller can fix all of them in a single pass.
 func QuickStart(ctx context.Context, q QuickConfig) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var problems []string
 
 	env := q.Environment
 	if env == "" {
 		env = EnvLocal
+	} else if norm, err := oscu.NormalizeEnvironment(string(env)); err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		env = norm
 	}
-	switch env {
-	case EnvDisabled, EnvLocal, EnvSandbox, EnvProduction:
-	default:
-		problems = append(problems, fmt.Sprintf("invalid Environment %q (expected DISABLED, LOCAL, SANDBOX, or PRODUCTION)", q.Environment))
+
+	dialect := q.Dialect
+	if dialect != "" {
+		norm, err := sqlstore.NormalizeDialect(string(dialect))
+		if err != nil {
+			problems = append(problems, err.Error())
+		} else {
+			dialect = norm
+		}
 	}
 
 	if q.TIN == "" {
@@ -89,15 +107,16 @@ func QuickStart(ctx context.Context, q QuickConfig) (*Client, error) {
 		bhf = "00"
 	}
 
+	deviceSerial := strings.TrimSpace(q.DeviceSerial)
 	client, err := New(ctx, Config{
-		Dialect:                       q.Dialect,
+		Dialect:                       dialect,
 		DSN:                           q.DSN,
 		AutoMigrate:                   q.DSN != "",
 		Environment:                   env,
 		ServerURL:                     q.ServerURL,
 		TIN:                           pin,
 		BranchID:                      bhf,
-		DeviceSerial:                  q.DeviceSerial,
+		DeviceSerial:                  deviceSerial,
 		CmcKey:                        q.CmcKey,
 		APIAuthToken:                  q.APIAuthToken,
 		AllowUnauthenticatedMutations: q.APIAuthToken == "" && env == EnvLocal,
@@ -114,14 +133,14 @@ func QuickStart(ctx context.Context, q QuickConfig) (*Client, error) {
 
 	if _, err := client.ConfigureSeller(ctx, store.SellerConfig{
 		TenantID:     q.DefaultTenant,
-		LegalName:    q.LegalName,
-		TradingName:  q.TradingName,
+		LegalName:    strings.TrimSpace(q.LegalName),
+		TradingName:  strings.TrimSpace(q.TradingName),
 		TIN:          pin,
 		BranchID:     bhf,
-		DeviceSerial: q.DeviceSerial,
-		Address:      q.Address,
-		City:         q.City,
-		PostalCode:   q.PostalCode,
+		DeviceSerial: deviceSerial,
+		Address:      strings.TrimSpace(q.Address),
+		City:         strings.TrimSpace(q.City),
+		PostalCode:   strings.TrimSpace(q.PostalCode),
 		Country:      "Kenya",
 	}); err != nil {
 		_ = client.Close()

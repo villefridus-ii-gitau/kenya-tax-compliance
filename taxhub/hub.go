@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/audit"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/engine"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/store"
 	sqlstore "github.com/villefridus-ii-gitau/kenya-tax-compliance/store/sql"
@@ -60,10 +62,23 @@ type TaxHub struct {
 	OSCU   oscu.Transport
 	Policy *tax.Policy
 	Engine *engine.Engine
+
+	closeOnce *sync.Once
+	closeErr  error
 }
 
 // New constructs and migrates a TaxHub according to cfg.
+//
+// Provider spellings are normalized before use: Environment accepts
+// "production"/"prod"/"Sandbox"/… and Dialect accepts "PostgreSQL"/"pg"/
+// "sqlite3"/… (see oscu.NormalizeEnvironment and sqlstore.NormalizeDialect).
+// A misspelled TIN, an unrecognized environment/dialect, or conflicting
+// store settings (both SharedSQLDB and DSN) fail here with a specific
+// message instead of surfacing later as a mysterious KRA or database error.
 func New(ctx context.Context, cfg Config) (*TaxHub, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg.DefaultTenant = strings.TrimSpace(cfg.DefaultTenant)
 	if cfg.DefaultTenant == "" {
 		cfg.DefaultTenant = "default"
@@ -71,19 +86,58 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 	if err := store.ValidateTenantID(cfg.DefaultTenant); err != nil {
 		return nil, err
 	}
-	if cfg.Environment == "" {
+	if cfg.SharedSQLDB != nil && strings.TrimSpace(cfg.DSN) != "" {
+		return nil, errors.New("taxhub config sets both SharedSQLDB and DSN: set only one (SharedSQLDB wraps the host pool; DSN opens a dedicated pool)")
+	}
+	if cfg.Environment == "" && cfg.OSCUTransport != nil {
+		cfg.Environment = cfg.OSCUTransport.Environment()
+	}
+	if cfg.Environment != "" {
+		norm, err := oscu.NormalizeEnvironment(string(cfg.Environment))
+		if err != nil {
+			return nil, fmt.Errorf("taxhub config: %w", err)
+		}
+		cfg.Environment = norm
+	} else {
 		cfg.Environment = oscu.EnvLocal
-		if cfg.OSCUTransport != nil {
-			cfg.Environment = cfg.OSCUTransport.Environment()
+	}
+	if cfg.OSCUTransport != nil {
+		transportEnv, err := oscu.NormalizeEnvironment(string(cfg.OSCUTransport.Environment()))
+		if err != nil {
+			return nil, fmt.Errorf("custom OSCU transport reports an unknown environment %q: %w", cfg.OSCUTransport.Environment(), err)
+		}
+		if transportEnv != cfg.Environment {
+			return nil, fmt.Errorf("custom OSCU transport environment %q must match the hub environment %q", transportEnv, cfg.Environment)
 		}
 	}
-	switch cfg.Environment {
-	case oscu.EnvDisabled, oscu.EnvLocal, oscu.EnvSandbox, oscu.EnvProduction:
-	default:
-		return nil, errors.New("unknown OSCU environment")
+	if strings.TrimSpace(cfg.TIN) != "" {
+		pin, err := money.NormalizeKRAPIN(cfg.TIN)
+		if err != nil {
+			return nil, fmt.Errorf("taxhub config TIN: %w", err)
+		}
+		cfg.TIN = pin
 	}
-	if cfg.OSCUTransport != nil && cfg.OSCUTransport.Environment() != cfg.Environment {
-		return nil, errors.New("custom OSCU transport environment must match the hub environment")
+	cfg.BranchID = strings.TrimSpace(cfg.BranchID)
+	cfg.DeviceSerial = strings.TrimSpace(cfg.DeviceSerial)
+	cfg.CmcKey = strings.TrimSpace(cfg.CmcKey)
+	cfg.ServerURL = strings.TrimSpace(cfg.ServerURL)
+	if cfg.Dialect != "" {
+		dialect, err := sqlstore.NormalizeDialect(string(cfg.Dialect))
+		if err != nil {
+			return nil, fmt.Errorf("taxhub config: %w", err)
+		}
+		cfg.Dialect = dialect
+	}
+	if cfg.AuditDBDialect != "" {
+		dialect, err := sqlstore.NormalizeDialect(string(cfg.AuditDBDialect))
+		if err != nil {
+			return nil, fmt.Errorf("taxhub audit config: %w", err)
+		}
+		cfg.AuditDBDialect = dialect
+	}
+	if (cfg.Dialect == sqlstore.DialectPostgres || cfg.Dialect == sqlstore.DialectMySQL) &&
+		cfg.SharedSQLDB == nil && strings.TrimSpace(cfg.DSN) == "" && strings.TrimSpace(cfg.AuditDBDSN) == "" {
+		return nil, fmt.Errorf("taxhub config sets dialect %q without a DSN or shared SQL pool: staying silent would fall back to an in-memory store and lose fiscal data; set DSN (or KTC_DB_DSN in the CLI)", cfg.Dialect)
 	}
 	if cfg.Environment == oscu.EnvProduction && cfg.SharedSQLDB == nil {
 		if strings.TrimSpace(cfg.DSN) == "" || sqliteMemory(cfg.Dialect, cfg.DSN) {
@@ -176,12 +230,13 @@ func New(ctx context.Context, cfg Config) (*TaxHub, error) {
 	}
 
 	return &TaxHub{
-		Config: cfg,
-		Store:  st,
-		Audit:  aud,
-		OSCU:   transport,
-		Policy: cfg.Policy,
-		Engine: eng,
+		Config:    cfg,
+		Store:     st,
+		Audit:     aud,
+		OSCU:      transport,
+		Policy:    cfg.Policy,
+		Engine:    eng,
+		closeOnce: &sync.Once{},
 	}, nil
 }
 
@@ -208,10 +263,15 @@ func NewMemoryHub() (*TaxHub, error) {
 	})
 }
 
-// Close closes the underlying store.
+// Close closes the underlying store. It is idempotent: repeated calls
+// (e.g. an explicit Close plus a deferred Close) return the first result.
 func (h *TaxHub) Close() error {
 	if h == nil || h.Store == nil {
 		return errors.New("tax hub is not initialized")
 	}
-	return h.Store.Close()
+	if h.closeOnce == nil {
+		return h.Store.Close()
+	}
+	h.closeOnce.Do(func() { h.closeErr = h.Store.Close() })
+	return h.closeErr
 }
