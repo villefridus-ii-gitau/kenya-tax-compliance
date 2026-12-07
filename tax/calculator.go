@@ -102,9 +102,7 @@ func CalculatePrice(input PriceInput) (*LineCalculation, error) {
 
 // CalculatePrice computes exact Kenyan taxes for a single line using Policy rates.
 func (p *Policy) CalculatePrice(input PriceInput) (*LineCalculation, error) {
-	if p == nil {
-		p = defaultCalculatorPolicy
-	}
+	p = p.orDefault()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.calculatePrice(input)
@@ -397,9 +395,7 @@ func CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, error) {
 
 // CalculateInvoice computes exact line-level and header-level totals using Policy rates.
 func (p *Policy) CalculateInvoice(input InvoiceInput) (*InvoiceCalculation, error) {
-	if p == nil {
-		p = defaultCalculatorPolicy
-	}
+	p = p.orDefault()
 	if len(input.Lines) == 0 {
 		return nil, errors.New("invoice must contain at least one line item")
 	}
@@ -595,9 +591,7 @@ func CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bo
 
 // CalculateWithholdingTax computes Kenyan WHT using Policy rates.
 func (p *Policy) CalculateWithholdingTax(grossCents int64, category WHTCategory, resident bool) (*WHTCalculation, error) {
-	if p == nil {
-		p = defaultCalculatorPolicy
-	}
+	p = p.orDefault()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.calculateWithholdingTax(grossCents, category, resident)
@@ -687,9 +681,7 @@ func CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
 
 // CalculateTurnoverTax computes Kenyan Turnover Tax using Policy rate.
 func (p *Policy) CalculateTurnoverTax(grossSalesCents int64) (*TOTCalculation, error) {
-	if p == nil {
-		p = defaultCalculatorPolicy
-	}
+	p = p.orDefault()
 	if grossSalesCents < 0 {
 		return nil, errors.New("gross sales cannot be negative")
 	}

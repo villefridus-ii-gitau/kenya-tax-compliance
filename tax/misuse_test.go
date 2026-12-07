@@ -146,6 +146,14 @@ func TestPolicyZeroAndNilMisuse(t *testing.T) {
 	if got := zero.VATRateBps(TaxStandard); got != 1600 {
 		t.Errorf("zero policy VATRateBps = %d", got)
 	}
+	// A completely zero Policy must not silently charge 0% VAT.
+	zp := &Policy{}
+	if res, err := zp.CalculatePrice(PriceInput{UnitPriceCents: 11600, TaxType: TaxStandard, PriceMode: PriceInclusive}); err != nil || res.TaxCents != 1600 {
+		t.Errorf("zero policy CalculatePrice: %+v, %v", res, err)
+	}
+	if got := zp.VATRateBps(TaxStandard); got != 1600 {
+		t.Errorf("zero policy VATRateBps = %d, want default 1600", got)
+	}
 	var nilPolicy *Policy
 	nilPolicy.SetVATRateBps(TaxStandard, 1600) // must not panic
 	nilPolicy.SetTurnoverTaxRateBps(150)

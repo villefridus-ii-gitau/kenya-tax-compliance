@@ -6,6 +6,32 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
 )
 
+func TestZeroReceiptDataRendersWithoutPanic(t *testing.T) {
+	var zero ReceiptData
+	if _, err := RenderPDF(zero); err != nil {
+		t.Errorf("zero PDF: %v", err)
+	}
+	if _, err := RenderHTML(zero); err != nil {
+		t.Errorf("zero HTML: %v", err)
+	}
+	if _, err := RenderThermalText(zero, 0); err != nil {
+		t.Errorf("zero thermal: %v", err)
+	}
+	if _, err := RenderESCPOS(zero, -5); err != nil {
+		t.Errorf("zero ESCPOS: %v", err)
+	}
+	// Absurd column counts clamp instead of misbehaving.
+	if _, err := RenderThermalText(zero, 100000); err != nil {
+		t.Errorf("huge cols: %v", err)
+	}
+	if _, err := GenerateQRPNG("", 0); err == nil {
+		t.Error("empty QR payload accepted")
+	}
+	if _, err := GenerateQRSVG("x", 9999); err == nil {
+		t.Error("oversized SVG module accepted")
+	}
+}
+
 func TestKindAndEvidenceSpellingsNormalize(t *testing.T) {
 	d := ReceiptData{
 		Kind:           "invoice",

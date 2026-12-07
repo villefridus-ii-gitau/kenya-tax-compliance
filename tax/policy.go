@@ -74,6 +74,32 @@ func DefaultPolicy() *Policy {
 	}
 }
 
+// isZeroPolicy reports whether p is a zero Policy that was never populated
+// (var p Policy / &Policy{}). A zero policy would otherwise charge 0% VAT
+// on everything — never a sane filing intent — so calculations treat it
+// as DefaultPolicy. A policy populated via setters is not zero.
+func (p *Policy) isZeroPolicy() bool {
+	if p == nil {
+		return true
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.vatRatesBps) == 0 && len(p.whtResidentBps) == 0 &&
+		len(p.whtNonResidentBps) == 0 && len(p.customLeviesBps) == 0 &&
+		p.turnoverTaxBps == 0 && p.monthlyRentalBps == 0 && p.tourismLevyBps == 0 &&
+		p.withholdingVATBps == 0 && p.septEffectiveBps == 0 && p.dstBps == 0 &&
+		p.idfBps == 0 && p.rdlBps == 0 && p.shifBps == 0 && p.housingLevyBps == 0 &&
+		p.personalReliefCents == 0
+}
+
+// orDefault returns p, or the defaults for a nil/zero Policy.
+func (p *Policy) orDefault() *Policy {
+	if p.isZeroPolicy() {
+		return defaultCalculatorPolicy
+	}
+	return p
+}
+
 // Clone returns an independent deep copy of Policy.
 func (p *Policy) Clone() *Policy {
 	if p == nil {
@@ -117,9 +143,7 @@ func (p *Policy) Clone() *Policy {
 // VATRateBps returns the configured rate in basis points for a TaxType.
 // Aliases such as "standard" or "b" resolve to the canonical tax type.
 func (p *Policy) VATRateBps(t TaxType) int64 {
-	if p == nil {
-		return DefaultPolicy().VATRateBps(t)
-	}
+	p = p.orDefault()
 	if norm, err := NormalizeTaxType(string(t)); err == nil {
 		t = norm
 	}
