@@ -62,6 +62,19 @@ func (c *Client) CreateInvoice(ctx context.Context, payload map[string]any) (map
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any) (map[string]any, error) {
+	if c == nil {
+		return nil, errors.New("kenyatax SDK client is not initialized (use NewClient)")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	if baseURL == "" {
+		return nil, errors.New("SDK client base URL is required (use NewClient)")
+	}
+	if body == nil && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) {
+		return nil, errors.New("request payload is required")
+	}
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -70,15 +83,19 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any) (map
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.AuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.AuthToken)
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.AuthToken))
 	}
-	resp, err := c.HTTPClient.Do(req)
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = httpguard.Client(15*time.Second, nil)
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -21,6 +22,7 @@ import (
 
 	ktc "github.com/villefridus-ii-gitau/kenya-tax-compliance"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/api"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/money"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/routes"
 	_ "github.com/villefridus-ii-gitau/kenya-tax-compliance/store/sql/drivers"
@@ -55,7 +57,8 @@ func main() {
 		printUsage()
 		return
 	default:
-		err = fmt.Errorf("unknown subcommand %q", sub)
+		commands := []string{"calc", "suggest", "guide", "invoice", "verify", "serve", "routes"}
+		err = fmt.Errorf("unknown subcommand %q (commands: %s)%s", sub, strings.Join(commands, ", "), fuzzy.DidYouMean(sub, commands))
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -76,14 +79,46 @@ Usage:
   kenya-tax-compliance routes   [--category oscu]`)
 }
 
+// parseFlags parses quietly and turns a misspelled flag into a suggestion
+// instead of a usage dump.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		const marker = "flag provided but not defined: -"
+		if idx := strings.Index(err.Error(), marker); idx >= 0 {
+			name := strings.TrimSpace(err.Error()[idx+len(marker):])
+			var defined []string
+			fs.VisitAll(func(f *flag.Flag) { defined = append(defined, f.Name) })
+			return fmt.Errorf("unknown flag -%s%s (defined flags: -%s)", name, fuzzy.DidYouMean(name, defined), strings.Join(defined, ", -"))
+		}
+		return err
+	}
+	return nil
+}
+
+// rejectArgs refuses stray positional arguments instead of silently
+// ignoring them (calc 522 used to calculate a zero price).
+func rejectArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument(s): %s (pass values with flags, e.g. --price 522)", strings.Join(fs.Args(), " "))
+	}
+	return nil
+}
+
 func runCalc(args []string) error {
 	fs := flag.NewFlagSet("calc", flag.ContinueOnError)
 	price := fs.String("price", "0", "unit price in KES")
 	taxCode := fs.String("tax", "B", "KRA tax type (A=Exempt, B=16%, C=Zero-Rated, D=Non-VAT, E=historical 8%)")
 	inclusive := fs.Bool("inclusive", false, "price includes VAT")
 	qty := fs.Int64("qty", 1, "quantity")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if err := rejectArgs(fs); err != nil {
+		return err
+	}
+	if *qty <= 0 {
+		return fmt.Errorf("--qty must be positive, got %d", *qty)
 	}
 	tt, err := ktc.NormalizeTaxType(*taxCode)
 	if err != nil {
@@ -127,6 +162,9 @@ func runSuggest(args []string) error {
 }
 
 func runGuide(args []string) error {
+	if len(args) > 1 {
+		return fmt.Errorf("unexpected argument(s): %s (usage: guide [CODE])", strings.Join(args[1:], " "))
+	}
 	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
 		g, err := ktc.GetTaxGuide(args[0])
 		if err != nil {
@@ -152,8 +190,14 @@ func runInvoice(args []string) error {
 	buyer := fs.String("buyer", "Test", "buyer name")
 	format := fs.String("format", "thermal80", "output format: thermal80, thermal58, pdf, html, json")
 	outPath := fs.String("out", "", "optional file path to write output")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if err := rejectArgs(fs); err != nil {
+		return err
+	}
+	if *qty <= 0 {
+		return fmt.Errorf("--qty must be positive, got %d", *qty)
 	}
 	tt, err := ktc.NormalizeTaxType(*taxCode)
 	if err != nil {
@@ -220,7 +264,10 @@ func runVerify(args []string) error {
 	dialect := fs.String("db-dialect", "", "SQL dialect (sqlite, postgres, mysql)")
 	dsn := fs.String("db-dsn", "", "SQL DSN (defaults to KTC_DB_DSN)")
 	tenant := fs.String("tenant", "verify-kra", "tenant ID")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := rejectArgs(fs); err != nil {
 		return err
 	}
 	if *dsn == "" {
@@ -252,7 +299,10 @@ func runServe(args []string) error {
 	authToken := fs.String("auth-token", "", "fiscal API Bearer token (defaults to KTC_API_AUTH_TOKEN)")
 	dialect := fs.String("db-dialect", "", "SQL dialect (sqlite, postgres, mysql)")
 	dsn := fs.String("db-dsn", "", "SQL DSN (defaults to KTC_DB_DSN)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := rejectArgs(fs); err != nil {
 		return err
 	}
 	if *authToken == "" {
@@ -267,7 +317,7 @@ func runServe(args []string) error {
 	}
 	// A numeric loopback address guarantees the local listener stays local.
 	ip, _ := netip.ParseAddr(host)
-	local := ip.IsLoopback()
+	local := ip.IsLoopback() || strings.EqualFold(host, "localhost")
 	hasToken := strings.TrimSpace(*authToken) != ""
 	if !local && !hasToken {
 		return errors.New("a non-loopback listener requires an API auth token")
@@ -321,7 +371,10 @@ func runServe(args []string) error {
 func runRoutes(args []string) error {
 	fs := flag.NewFlagSet("routes", flag.ContinueOnError)
 	cat := fs.String("category", "", "filter by category")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := rejectArgs(fs); err != nil {
 		return err
 	}
 	list, err := routes.ResolveCategory(*cat)

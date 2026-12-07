@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/engine"
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/oscu"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/receipt"
 	"github.com/villefridus-ii-gitau/kenya-tax-compliance/routes"
@@ -203,7 +204,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		if !s.authorize(w, r) {
 			return
 		}
-		requested := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+		requested := strings.TrimSpace(queryAlias(r, "tenant_id", "tenantId", "tenant"))
 		scope := tenantScope{id: requested, bound: requested != ""}
 		if s.opts.ResolveTenant != nil {
 			tenant, err := s.opts.ResolveTenant(r)
@@ -271,7 +272,7 @@ func sameOriginRequest(r *http.Request) bool {
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if value := r.Header.Get("Content-Type"); value != "" {
 		mediaType, _, err := mime.ParseMediaType(value)
-		if err != nil || mediaType != "application/json" {
+		if err != nil || (mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json")) {
 			writeJSONError(w, http.StatusUnsupportedMediaType, "expected application/json")
 			return false
 		}
@@ -293,8 +294,23 @@ func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) boo
 		writeJSONError(w, http.StatusBadRequest, "expected a JSON object")
 		return false
 	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON request")
+	// Reject unknown fields: a misspelled key ("unit_price_cent") must fail
+	// loudly instead of being silently dropped while the real amount
+	// defaults to zero. Field-level decode errors name the offending
+	// field; pure syntax errors stay generic.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if strings.Contains(err.Error(), "unknown field") || strings.Contains(err.Error(), "cannot unmarshal") {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON request: "+err.Error())
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON request")
+		}
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "expected a single JSON object")
 		return false
 	}
 	return true
@@ -307,12 +323,36 @@ type tenantScope struct {
 	bound bool
 }
 
+// queryAlias returns the first non-empty value among equivalent query
+// parameter spellings, so ?tenantId= / ?q= / ?pin= style mistakes do not
+// silently fall through to defaults for a different tenant or query.
+func queryAlias(r *http.Request, names ...string) string {
+	q := r.URL.Query()
+	for _, name := range names {
+		if v := q.Get(name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func scopeOf(r *http.Request) (tenantScope, bool) {
+	scope, ok := r.Context().Value(tenantScopeKey{}).(tenantScope)
+	return scope, ok
+}
+
 func (s *Server) tenant(r *http.Request) string {
-	return r.Context().Value(tenantScopeKey{}).(tenantScope).id
+	if scope, ok := scopeOf(r); ok && scope.id != "" {
+		return scope.id
+	}
+	if s.Hub != nil {
+		return s.Hub.Config.DefaultTenant
+	}
+	return ""
 }
 
 func bindTenant(w http.ResponseWriter, r *http.Request, tenant *string) bool {
-	scope := r.Context().Value(tenantScopeKey{}).(tenantScope)
+	scope, _ := scopeOf(r)
 	*tenant = strings.TrimSpace(*tenant)
 	if *tenant == "" {
 		*tenant = scope.id
@@ -389,12 +429,12 @@ func (s *Server) handleTaxInvoiceCalc(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaxSuggest(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := queryAlias(r, "q", "query", "search", "text")
 	writeJSON(w, http.StatusOK, map[string]any{"suggestions": tax.SuggestTax(q)})
 }
 
 func (s *Server) handleTaxGuide(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
+	code := queryAlias(r, "code", "tax_code", "kind")
 	if code != "" {
 		g, err := tax.GetTaxGuide(code)
 		if err != nil {
@@ -404,7 +444,7 @@ func (s *Server) handleTaxGuide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, g)
 		return
 	}
-	q := r.URL.Query().Get("q")
+	q := queryAlias(r, "q", "query", "search", "text")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tax_types": tax.AllTaxTypes(),
 		"guides":    tax.SearchTaxGuide(q),
@@ -422,6 +462,44 @@ func (s *Server) handleTaxSchedules(w http.ResponseWriter, r *http.Request) {
 		tt = norm
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": tax.VATScheduleItems(tt)})
+}
+
+var statutoryKinds = []string{"wht", "whvat", "tot", "mri", "excise", "betting_excise", "tourism", "sept", "paye", "paye_for_month", "import", "cit", "cit_for_year", "cgt"}
+
+// normalizeStatutoryKind resolves kind spellings ("withholding_tax",
+// "PayE-for-Month", "rental income") to canonical kinds; "" when unknown.
+func normalizeStatutoryKind(raw string) string {
+	switch fuzzy.Key(raw) {
+	case "wht", "withholdingtax", "withholding":
+		return "wht"
+	case "whvat", "withholdingvat":
+		return "whvat"
+	case "tot", "turnovertax", "turnover":
+		return "tot"
+	case "mri", "rentalincome", "monthlyrentalincome", "rentaltax":
+		return "mri"
+	case "excise", "exciseduty":
+		return "excise"
+	case "bettingexcise", "bettinggamingexcise", "gamingexcise", "bettinggaming":
+		return "betting_excise"
+	case "tourism", "ctdl", "tourismlevy", "cateringlevy":
+		return "tourism"
+	case "sept", "dst", "significanteconomicpresencetax":
+		return "sept"
+	case "paye":
+		return "paye"
+	case "payeformonth", "datedpaye":
+		return "paye_for_month"
+	case "import", "customs", "importduty", "importduties", "customsduty":
+		return "import"
+	case "cit", "corporatetax", "corporationtax":
+		return "cit"
+	case "citforyear", "datedcit":
+		return "cit_for_year"
+	case "cgt", "capitalgains", "capitalgainstax":
+		return "cgt"
+	}
+	return ""
 }
 
 func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
@@ -443,7 +521,7 @@ func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resident := req.Resident != nil && *req.Resident
-	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	switch normalizeStatutoryKind(req.Kind) {
 	case "wht":
 		res, err := s.Hub.Policy.CalculateWithholdingTax(req.AmountCents, req.WHTCategory, resident)
 		writeResult(w, res, err)
@@ -489,7 +567,8 @@ func (s *Server) handleTaxStatutory(w http.ResponseWriter, r *http.Request) {
 	case "cgt":
 		writeJSON(w, http.StatusOK, map[string]any{"tax_cents": tax.CalculateCGT(req.AmountCents)})
 	default:
-		writeJSONError(w, http.StatusBadRequest, "unknown statutory tax kind")
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown statutory tax kind %q (expected one of: wht, whvat, tot, mri, excise, betting_excise, tourism, sept, paye, paye_for_month, import, cit, cit_for_year, cgt)%s",
+			req.Kind, fuzzy.DidYouMean(req.Kind, statutoryKinds)))
 	}
 }
 
@@ -588,12 +667,12 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(parts) == 2 {
-		switch parts[1] {
-		case "receipt":
+		switch fuzzy.Key(parts[1]) {
+		case "receipt", "render", "print":
 			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
-			fmtStr := r.URL.Query().Get("format")
+			fmtStr := queryAlias(r, "format", "fmt")
 			data, ct, err := s.Hub.Engine.RenderReceipt(r.Context(), tid, docID, fmtStr)
 			if err != nil {
 				writeFiscalResult(w, nil, err)
@@ -606,7 +685,7 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
 			return
-		case "qr":
+		case "qr", "qrcode":
 			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
@@ -619,7 +698,7 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusConflict, "invoice has no KRA verification QR URL yet")
 				return
 			}
-			if r.URL.Query().Get("format") == "svg" {
+			if strings.EqualFold(queryAlias(r, "format", "fmt"), "svg") {
 				svg, err := receipt.GenerateQRSVG(doc.Evidence.VerificationURL, 5)
 				if err != nil {
 					writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -637,14 +716,14 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(png)
 			return
-		case "retry":
+		case "retry", "resubmit":
 			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.Hub.Engine.RetryDocument(r.Context(), tid, docID)
 			writeSubmission(w, http.StatusOK, res, err)
 			return
-		case "reconcile":
+		case "reconcile", "resolve":
 			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
@@ -661,6 +740,17 @@ func (s *Server) handleInvoiceSubpath(w http.ResponseWriter, r *http.Request) {
 			writeFiscalResult(w, res, err)
 			return
 		}
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "invoice action not found",
+			"path":  r.URL.Path,
+			"suggestions": []string{
+				routes.PathInvoices + "/" + docID + "/receipt",
+				routes.PathInvoices + "/" + docID + "/qr",
+				routes.PathInvoices + "/" + docID + "/retry",
+				routes.PathInvoices + "/" + docID + "/reconcile",
+			},
+		})
+		return
 	}
 	s.handleNotFound(w, r)
 }
@@ -680,7 +770,7 @@ func (s *Server) handleVATReturn(w http.ResponseWriter, r *http.Request) {
 }
 
 func since(r *http.Request) string {
-	return r.URL.Query().Get("last_req_dt")
+	return queryAlias(r, "last_req_dt", "lastReqDt", "last_req_date", "since")
 }
 
 func (s *Server) handleOSCUCodeList(w http.ResponseWriter, r *http.Request) {
@@ -704,7 +794,7 @@ func (s *Server) handleOSCUNotices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOSCUCustomer(w http.ResponseWriter, r *http.Request) {
-	res, err := s.Hub.Engine.VerifyCustomerPIN(r.Context(), s.tenant(r), r.URL.Query().Get("pin"))
+	res, err := s.Hub.Engine.VerifyCustomerPIN(r.Context(), s.tenant(r), queryAlias(r, "pin", "customer_pin", "cust_tin", "customerPin"))
 	writeFiscalResult(w, res, err)
 }
 

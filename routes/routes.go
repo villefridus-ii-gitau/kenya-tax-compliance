@@ -5,6 +5,8 @@ package routes
 import (
 	"fmt"
 	"strings"
+
+	"github.com/villefridus-ii-gitau/kenya-tax-compliance/internal/fuzzy"
 )
 
 const (
@@ -95,11 +97,31 @@ func AllRoutes() []RouteSpec {
 	return out
 }
 
+var categoryAliases = map[string]string{
+	"tax": "tax", "taxes": "tax", "taxation": "tax",
+	"fiscal": "fiscal", "invoices": "fiscal", "invoice": "fiscal",
+	"oscu": "oscu", "etims": "oscu", "kra": "oscu",
+	"system": "system", "health": "system",
+	"report": "reports", "reports": "reports", "vatreturn": "reports",
+	"webhook": "webhooks", "webhooks": "webhooks", "callbacks": "webhooks",
+	"audit": "audit",
+	"ui":    "ui", "studio": "ui",
+}
+
+var categoryNames = []string{"system", "tax", "fiscal", "reports", "oscu", "webhooks", "audit", "ui"}
+
 // ResolveCategory filters routes by category (empty returns all).
+// Common spellings ("taxes", "webhook", "etims", "studio") and one-edit
+// misspellings resolve; unknown categories suggest the closest match.
 func ResolveCategory(cat string) ([]RouteSpec, error) {
 	c := strings.ToLower(strings.TrimSpace(cat))
 	if c == "" {
 		return AllRoutes(), nil
+	}
+	if alias, ok := categoryAliases[c]; ok {
+		c = alias
+	} else if best, _, ok := fuzzy.Closest(c, categoryNames, 1); ok {
+		c = best
 	}
 	var out []RouteSpec
 	for _, r := range registry {
@@ -108,7 +130,8 @@ func ResolveCategory(cat string) ([]RouteSpec, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("unknown route category %q (available: system, tax, fiscal, reports, oscu, webhooks, audit, ui)", cat)
+		return nil, fmt.Errorf("unknown route category %q (available: system, tax, fiscal, reports, oscu, webhooks, audit, ui)%s",
+			cat, fuzzy.DidYouMean(cat, categoryNames))
 	}
 	return out, nil
 }

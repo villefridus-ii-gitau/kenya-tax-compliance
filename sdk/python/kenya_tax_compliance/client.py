@@ -24,6 +24,10 @@ class KenyaTaxClient:
     """Zero-dependency Python 3 client for the Kenya Tax Compliance HTTP API."""
 
     def __init__(self, base_url: str, auth_token: str = "", timeout: float = 15.0):
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError('base_url is required (e.g. "https://api.example.com" or "http://127.0.0.1:8094")')
+        if not isinstance(auth_token, str):
+            raise ValueError("auth_token must be a string")
         raw = base_url.strip()
         parsed = urllib.parse.urlsplit(raw)
         if not parsed.hostname or parsed.username is not None or "?" in raw or "#" in raw:
@@ -58,8 +62,10 @@ class KenyaTaxClient:
             return json.loads(body.decode("utf-8"))
 
     def calculate(self, price: float, tax_type: str = "B", price_mode: str = "inclusive", quantity: int = 1):
-        if not math.isfinite(price) or price < 0 or not isinstance(quantity, int) or quantity <= 0:
-            raise ValueError("price must be >= 0 and quantity > 0")
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+            raise ValueError("price must be a finite number >= 0")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            raise ValueError("quantity must be a positive integer")
         return self._request("POST", "/v1/tax/calculate", {
             "major_price": price,
             "tax_type": tax_type,
@@ -69,10 +75,12 @@ class KenyaTaxClient:
 
     def calculate_statutory(self, payload: dict):
         """Apply a statutory tax calculation using the API's kind and period fields."""
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError('statutory payload must be a non-empty dict such as {"kind": "paye", ...}')
         return self._request("POST", "/v1/tax/statutory", payload)
 
     def suggest(self, query: str):
-        if not query or not query.strip():
+        if not isinstance(query, str) or not query.strip():
             raise ValueError("query is required")
         return self._request("GET", "/v1/tax/suggest?q=" + urllib.parse.quote(query))
 

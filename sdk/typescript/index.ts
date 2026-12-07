@@ -66,6 +66,12 @@ export class KenyaTaxClient {
   private readonly authToken?: string;
 
   constructor(baseUrl: string, authToken?: string) {
+    if (typeof baseUrl !== "string" || !baseUrl.trim()) {
+      throw new Error("baseUrl is required (e.g. \"https://api.example.com\" or \"http://127.0.0.1:8094\")");
+    }
+    if (authToken !== undefined && typeof authToken !== "string") {
+      throw new Error("authToken must be a string when provided");
+    }
     const raw = baseUrl.trim();
     const u = new URL(raw);
     if (u.username || u.password || raw.includes("?") || raw.includes("#")) {
@@ -96,6 +102,9 @@ export class KenyaTaxClient {
   }
 
   calculate(opts: CalculateOptions) {
+    if (opts === null || typeof opts !== "object") {
+      throw new Error("calculate options are required (supply major_price or unit_price_cents, plus tax_type)");
+    }
     const { major_price, unit_price_cents, quantity } = opts;
     if ((major_price === undefined) === (unit_price_cents === undefined)) {
       throw new Error("supply either major_price or unit_price_cents");
@@ -113,15 +122,21 @@ export class KenyaTaxClient {
   }
 
   calculateStatutory(payload: Record<string, unknown>) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("payload is required (an object such as { kind: \"paye\", ... })");
+    }
     return this.request("POST", "/v1/tax/statutory", payload);
   }
 
   suggest(query: string) {
-    if (!query.trim()) throw new Error("query is required");
+    if (typeof query !== "string" || !query.trim()) throw new Error("query is required");
     return this.request("GET", `/v1/tax/suggest?q=${encodeURIComponent(query)}`);
   }
 
   createInvoice(payload: Record<string, unknown>) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("payload is required (an invoice object with lines)");
+    }
     return this.request("POST", "/v1/invoices", payload);
   }
 }

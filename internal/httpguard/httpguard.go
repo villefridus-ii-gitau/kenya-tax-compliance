@@ -4,6 +4,7 @@ package httpguard
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -20,9 +21,16 @@ var ErrResponseTooLarge = errors.New("HTTP response body exceeds size limit")
 // loopback development servers when permitLoopback is set.
 func Endpoint(raw string, permitLoopback bool) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("endpoint URL is required")
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" || strings.Contains(raw, "#") {
-		return nil, errors.New("endpoint must be an absolute URL without credentials or fragments")
+		hint := ""
+		if !strings.Contains(raw, "://") {
+			hint = fmt.Sprintf(" (missing scheme; try \"https://%s\")", raw)
+		}
+		return nil, fmt.Errorf("endpoint must be an absolute URL without credentials or fragments%s", hint)
 	}
 	if u.Scheme == "https" {
 		return u, nil
