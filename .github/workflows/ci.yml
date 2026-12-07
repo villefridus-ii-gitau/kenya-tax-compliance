@@ -7,13 +7,18 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded PR runs; branch pushes always run to completion.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
 env:
   GOTOOLCHAIN: local
 
 jobs:
   go:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       matrix:
         go: ["1.26.x", "1.27.x"]
@@ -27,13 +32,37 @@ jobs:
           check-latest: true
       - run: go mod verify
       - run: go mod tidy -diff
+      - name: Check formatting
+        if: matrix.go == '1.27.x'
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Check migration guard
         run: ./scripts/check-migrations.sh --self-test && ./scripts/check-migrations.sh .
       - run: go vet ./...
-      - run: go test -race ./...
+      - name: Test (1.26)
+        if: matrix.go == '1.26.x'
+        run: go test -race -timeout 15m ./...
+      - name: Test with shuffle and coverage (1.27)
+        if: matrix.go == '1.27.x'
+        run: |
+          go test -race -shuffle=on -timeout 15m -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+      - name: Fuzz (short)
+        if: matrix.go == '1.27.x'
+        run: |
+          go test -run '^$' -fuzz FuzzParseDecimalAndKRAPIN -fuzztime 20s .
+          go test -run '^$' -fuzz FuzzNormalizers -fuzztime 20s .
+      - name: Benchmark smoke
+        if: matrix.go == '1.27.x'
+        run: go test -run '^$' -bench . -benchtime 20x -benchmem ./...
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
         if: matrix.go == '1.27.x'
-      - name: Build without CGO
+      - name: Build without CGO (compile check)
         if: matrix.go == '1.27.x'
         env:
           CGO_ENABLED: "0"
@@ -41,6 +70,26 @@ jobs:
           GOOS=linux GOARCH=arm64 go build -mod=readonly ./...
           GOOS=darwin GOARCH=arm64 go build -mod=readonly ./...
           GOOS=windows GOARCH=amd64 go build -mod=readonly ./...
+      - name: Build CLI packages
+        if: matrix.go == '1.27.x'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o dist/kenya-tax-compliance-linux-amd64 ./cli
+          GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o dist/kenya-tax-compliance-linux-arm64 ./cli
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -o dist/kenya-tax-compliance-darwin-arm64 ./cli
+          GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -o "dist/kenya-tax-compliance-windows-amd64.exe" ./cli
+          ./dist/kenya-tax-compliance-linux-amd64 routes --category tax | head -n 3
+          (cd dist && sha256sum kenya-tax-compliance-* > SHA256SUMS && cat SHA256SUMS)
+      - name: Upload CLI packages
+        if: matrix.go == '1.27.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kenya-tax-compliance-cli-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
 
   sql:
     runs-on: ubuntu-latest
@@ -74,26 +123,38 @@ jobs:
         with:
           go-version: "1.27.x"
           check-latest: true
-      - run: go test -race -count=1 -run TestFiscalTransactionsAcrossConnections ./store/sql
+      # Full store/sql suite under -race against real PostgreSQL + MySQL
+      # (dialect-gated tests use the DSNs; sqlite tests use temp files).
+      # Run the cross-connection fiscal test three times for flake hunting.
+      - run: go test -race -count=1 -timeout 10m ./store/sql
+        env:
+          KTC_TEST_POSTGRES_DSN: postgres://postgres:ktc-test-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/ktc_test?sslmode=disable
+          KTC_TEST_MYSQL_DSN: ktc_test:ktc-test-fixture@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/ktc_test
+      - run: go test -race -count=3 -timeout 10m -run TestFiscalTransactionsAcrossConnections ./store/sql
         env:
           KTC_TEST_POSTGRES_DSN: postgres://postgres:ktc-test-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/ktc_test?sslmode=disable
           KTC_TEST_MYSQL_DSN: ktc_test:ktc-test-fixture@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/ktc_test
 
   sdk:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: python -m pip install ./sdk/python
       - run: python -m unittest discover -s sdk/python/tests
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm ci --ignore-scripts
         working-directory: sdk/typescript

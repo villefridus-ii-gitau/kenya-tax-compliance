@@ -6,11 +6,11 @@ import (
 
 func TestRedactMapAndString(t *testing.T) {
 	in := map[string]any{
-		"cmcKey":     "SUPER-SECRET-KEY",
-		"userPswd":   "pass123",
-		"note":       "Call 0712345678 or jane@example.co.ke",
-		"tin":        "P052296195S",
-		"nested":     map[string]any{"webhook_secret": "whsec_123"},
+		"cmcKey":   "SUPER-SECRET-KEY",
+		"userPswd": "pass123",
+		"note":     "Call 0712345678 or jane@example.co.ke",
+		"tin":      "P052296195S",
+		"nested":   map[string]any{"webhook_secret": "whsec_123"},
 	}
 	out := RedactMap(in)
 	if out["cmcKey"] != "[REDACTED]" || out["userPswd"] != "[REDACTED]" {
